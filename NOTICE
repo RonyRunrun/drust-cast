@@ -9,7 +9,16 @@ This product includes software developed by RonyRunrun and third-party open-sour
    Licensed under the Apache License, Version 2.0
    Source: https://github.com/Genymobile/scrcpy
 
-2. Rust Crate Dependencies
+2. Optional Bundled Runtime Tools (included in All-in-One Windows MSI installer):
+   - Android Debug Bridge (`adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`)
+     Copyright (C) The Android Open Source Project
+     Licensed under the Apache License, Version 2.0
+     Source: https://developer.android.com/tools/releases/platform-tools
+   - FFmpeg (`ffmpeg.exe`, prebuilt Windows release from gyan.dev)
+     Copyright (C) the FFmpeg developers
+     Licensed under GPLv3 / LGPL — see https://ffmpeg.org/legal.html
+
+3. Rust Crate Dependencies
    - eframe / egui (MIT OR Apache-2.0)
    - cpal (Apache-2.0)
    - rfd (MIT)

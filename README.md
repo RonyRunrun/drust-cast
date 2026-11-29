@@ -64,18 +64,24 @@ Many Android mirroring tools suffer from **noticeable video delay**, **audio des
 
 - **OS:** Windows 10 / 11 (64-bit)
 - **Android:** USB Debugging enabled (**Android 11+** for internal PC audio; Android < 11 gracefully runs video-only)
-- **Dependencies in `PATH`:**
-  - [Android Platform Tools (`adb.exe`)](https://developer.android.com/tools/releases/platform-tools) *(or locate `adb.exe` directly inside Drust Cast)*
-  - [FFmpeg](https://ffmpeg.org/download.html) (`ffmpeg.exe` in `PATH`)
+- **Dependencies:**
+  - **Using the `.msi` Installer (Recommended):** **None!** `adb` and `ffmpeg` are already bundled inside (`Zero-Setup`).
+  - **Using the Portable `.zip`:** [Android Platform Tools (`adb.exe`)](https://developer.android.com/tools/releases/platform-tools) and [FFmpeg](https://ffmpeg.org/download.html) (`ffmpeg.exe`) in `PATH`.
 
 ---
 
 ## Quick Start (Windows)
 
-1. Download **`DrustCast-v0.1.0-windows-x64.zip`** from [**GitHub Releases**](https://github.com/RonyRunrun/drust-cast/releases).
-2. Extract the ZIP archive (keep the `assets/` folder next to `drust-cast.exe`).
+### Option 1: All-in-One Installer (`.msi`) — Recommended (Zero Setup)
+1. Download **`DrustCast-v0.1.0-windows-x64.msi`** from [**GitHub Releases**](https://github.com/RonyRunrun/drust-cast/releases).
+2. Double-click the `.msi` to install (includes `drust-cast.exe`, `scrcpy-server`, `adb`, and `ffmpeg`, plus Start Menu & Desktop shortcuts).
 3. Enable **Developer Options → USB Debugging** on your Android phone and plug it in via USB.
-4. Launch `drust-cast.exe` and click **Start Casting**.
+4. Open **Drust Cast** and click **Start Casting**.
+
+### Option 2: Portable Archive (`.zip`) — Lightweight
+1. Download and extract **`DrustCast-v0.1.0-windows-x64.zip`** from [**GitHub Releases**](https://github.com/RonyRunrun/drust-cast/releases) (keep the `assets/` folder next to `drust-cast.exe`).
+2. Make sure `adb` and `ffmpeg` are available in your system `PATH`.
+3. Launch `drust-cast.exe` and click **Start Casting**.
 
 ### Connecting Over Wi-Fi (Including PC on LAN + Phone on Wi-Fi)
 - **Fastest Way:** Connect via USB briefly → click **Switch to Wi-Fi** on your device card → unplug USB once the Wi-Fi card appears!

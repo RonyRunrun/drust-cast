@@ -237,7 +237,8 @@ impl VideoDecoder {
     where
         F: Fn() + Send + 'static,
     {
-        let mut child = create_hidden_command("ffmpeg")
+        let ffmpeg_bin = crate::adb::detect_ffmpeg();
+        let mut child = create_hidden_command(ffmpeg_bin)
             .args([
                 "-hide_banner",
                 "-loglevel",

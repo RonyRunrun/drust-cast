@@ -81,7 +81,7 @@ pub struct DevicePropsCache {
     pub sdk_version: u32,
 }
 
-/// Auto-detects `adb.exe` checking custom path, `PATH`, and common Windows install directories.
+/// Auto-detects `adb.exe` checking custom path, bundled `bin/adb.exe`, `PATH`, and common Windows install directories.
 pub fn detect_adb(custom_path: Option<&str>) -> Option<PathBuf> {
     if let Some(custom) = custom_path {
         let p = PathBuf::from(custom.trim());
@@ -91,6 +91,17 @@ pub fn detect_adb(custom_path: Option<&str>) -> Option<PathBuf> {
     }
 
     let exe_name = if cfg!(windows) { "adb.exe" } else { "adb" };
+
+    // Prefer bundled `bin/adb.exe` next to `drust-cast.exe` for zero-setup MSI/ZIP distributions.
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if let Some(dir) = cur_exe.parent() {
+            for candidate in [dir.join("bin").join(exe_name), dir.join(exe_name)] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
 
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
@@ -124,6 +135,22 @@ pub fn detect_adb(custom_path: Option<&str>) -> Option<PathBuf> {
     }
 
     None
+}
+
+/// Resolves `ffmpeg.exe`, preferring a bundled `bin/ffmpeg.exe` next to `drust-cast.exe`
+/// before falling back to `ffmpeg` in `PATH`.
+pub fn detect_ffmpeg() -> PathBuf {
+    let exe_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if let Some(dir) = cur_exe.parent() {
+            for candidate in [dir.join("bin").join(exe_name), dir.join(exe_name)] {
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    PathBuf::from(exe_name)
 }
 
 /// Parses `adb devices -l` stdout into structured entries.
