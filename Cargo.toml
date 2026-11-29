@@ -1,0 +1,30 @@
+[package]
+name = "drust-cast"
+version = "0.1.0"
+edition = "2021"
+authors = ["RonyRunrun <masronfast@gmail.com>"]
+description = "Low-latency native Rust Android screen & audio caster for live streamers"
+license = "Apache-2.0"
+repository = "https://github.com/RonyRunrun/drust-cast"
+readme = "README.md"
+keywords = ["android", "scrcpy", "casting", "streaming", "egui"]
+categories = ["multimedia::video", "multimedia::audio"]
+
+[[bin]]
+name = "drust-cast"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.29"
+cpal = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = "0.15"
+directories = "5"
+log = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = false

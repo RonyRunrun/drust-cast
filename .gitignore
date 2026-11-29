@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target/
+/dist/
+**/*.rs.bk
+*.pdb
+
+# Private / internal multi-agent workflow & planning docs (do not publish)
+/.agents/
+/AGENTS.md
+/LEARNINGS.md
+/DESIGN.md
+/docs/
+/design/
+
+# Logs & temporary files
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
