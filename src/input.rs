@@ -5,7 +5,7 @@ use crate::scrcpy_protocol::{
     AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_UP, KEYCODE_A, KEYCODE_C, KEYCODE_DEL,
     KEYCODE_DPAD_DOWN, KEYCODE_DPAD_LEFT, KEYCODE_DPAD_RIGHT, KEYCODE_DPAD_UP, KEYCODE_ENTER,
     KEYCODE_FORWARD_DEL, KEYCODE_MOVE_END, KEYCODE_MOVE_HOME, KEYCODE_PAGE_DOWN, KEYCODE_PAGE_UP,
-    KEYCODE_TAB, KEYCODE_V, KEYCODE_X,
+    KEYCODE_TAB, KEYCODE_X,
 };
 use crate::session::CastSession;
 
@@ -264,10 +264,13 @@ pub fn handle_canvas_input(
 
                 // Standard Ctrl+A/C/V/X forwarding
                 if key_mods.ctrl && !key_mods.alt && !key_mods.shift {
+                    if *key == egui::Key::V {
+                        session.paste_pc_clipboard();
+                        continue;
+                    }
                     let ctrl_keycode = match key {
                         egui::Key::A => Some(KEYCODE_A),
                         egui::Key::C => Some(KEYCODE_C),
-                        egui::Key::V => Some(KEYCODE_V),
                         egui::Key::X => Some(KEYCODE_X),
                         _ => None,
                     };

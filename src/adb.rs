@@ -393,6 +393,312 @@ pub fn disconnect_wifi(adb_path: &Path, endpoint: &str) -> Result<(), String> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MdnsService {
+    pub instance_name: String,
+    pub service_type: String,
+    pub endpoint: String,
+    pub host: String,
+    pub port: u16,
+}
+
+impl MdnsService {
+    pub fn is_pairing(&self) -> bool {
+        self.service_type.contains("_adb-tls-pairing")
+    }
+
+    pub fn is_connect(&self) -> bool {
+        self.service_type.contains("_adb-tls-connect")
+    }
+}
+
+/// Parses output from `adb mdns services`.
+/// Example line: `adb-R5CT123456A-aBcDeF	_adb-tls-connect._tcp	192.168.1.50:41235`
+pub fn parse_mdns_services(raw: &str) -> Vec<MdnsService> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("List of discovered")
+            || trimmed.starts_with('*')
+        {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let instance_name = parts[0].to_string();
+        let service_type = parts[1].to_string();
+        let endpoint_raw = parts[2];
+        let Some((host, port_str)) = endpoint_raw.rsplit_once(':') else {
+            continue;
+        };
+        let Ok(port) = port_str.parse::<u16>() else {
+            continue;
+        };
+        if port == 0 || host.is_empty() {
+            continue;
+        }
+        out.push(MdnsService {
+            instance_name,
+            service_type,
+            endpoint: format!("{}:{}", host, port),
+            host: host.to_string(),
+            port,
+        });
+    }
+    out
+}
+
+pub fn list_mdns_services(adb_path: &Path) -> Vec<MdnsService> {
+    let Ok(output) = create_hidden_command(adb_path)
+        .args(["mdns", "services"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_mdns_services(&stdout)
+}
+
+/// Pairs an Android 11+ device via Wireless Debugging (`adb pair <ip>:<port> <code>`).
+pub fn pair_wifi(adb_path: &Path, endpoint: &str, code: &str) -> Result<String, String> {
+    let output = create_hidden_command(adb_path)
+        .args(["pair", endpoint, code])
+        .output()
+        .map_err(|e| format!("Failed to run adb pair: {}", e))?;
+
+    let combined = format!(
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let trimmed = combined.trim();
+    let lower = trimmed.to_lowercase();
+
+    if output.status.success() && lower.contains("successfully paired") {
+        Ok(endpoint.to_string())
+    } else if !trimmed.is_empty() {
+        Err(format!("Pairing failed: {}", trimmed))
+    } else {
+        Err(format!(
+            "Could not pair with {}. Verify Wireless Debugging pairing dialog is still open on your phone.",
+            endpoint
+        ))
+    }
+}
+
+/// Finds an `_adb-tls-connect._tcp` endpoint for the given host via `adb mdns services`.
+pub fn discover_wifi_connect_endpoint(adb_path: &Path, host: &str) -> Option<String> {
+    list_mdns_services(adb_path)
+        .into_iter()
+        .find(|svc| svc.is_connect() && svc.host == host)
+        .map(|svc| svc.endpoint)
+}
+
+/// Sanitizes a local filename before pushing into `/sdcard/Download/` on Android.
+pub fn sanitize_android_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\'' | '`' | '$' | ';'))
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches(['.', '-']);
+    if trimmed.is_empty() {
+        "drust-file.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Installs or updates an APK on the target Android device (`adb -s <serial> install -r <apk>`).
+pub fn install_apk(adb_path: &Path, serial: &str, apk_path: &Path) -> Result<String, String> {
+    let file_name = apk_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "app.apk".to_string());
+
+    let output = create_hidden_command(adb_path)
+        .args(["-s", serial, "install", "-r"])
+        .arg(apk_path)
+        .output()
+        .map_err(|e| format!("Failed to run adb install for {}: {}", file_name, e))?;
+
+    let combined = format!(
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let trimmed = combined.trim();
+    if output.status.success() && trimmed.to_lowercase().contains("success") {
+        Ok(file_name)
+    } else {
+        let reason = if trimmed.is_empty() {
+            "unknown ADB error"
+        } else {
+            trimmed
+        };
+        Err(format!("Failed to install {}: {}", file_name, reason))
+    }
+}
+
+/// Pushes a file to `/sdcard/Download/<sanitized_name>` and triggers Android MediaScanner.
+pub fn push_file_to_downloads(
+    adb_path: &Path,
+    serial: &str,
+    local_path: &Path,
+) -> Result<String, String> {
+    let raw_name = local_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file.bin".to_string());
+    let safe_name = sanitize_android_filename(&raw_name);
+    let remote_path = format!("/sdcard/Download/{}", safe_name);
+
+    let output = create_hidden_command(adb_path)
+        .args(["-s", serial, "push"])
+        .arg(local_path)
+        .arg(&remote_path)
+        .output()
+        .map_err(|e| format!("Failed to push {}: {}", safe_name, e))?;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!(
+            "Failed to push {}: {}",
+            safe_name,
+            if err.is_empty() { "adb push error" } else { &err }
+        ));
+    }
+
+    // Notify Android MediaScanner so images/videos appear in Gallery immediately.
+    // Pass arguments separately (safe_name already strips shell metacharacters).
+    let file_uri = format!("file://{}", remote_path);
+    let _ = create_hidden_command(adb_path)
+        .args([
+            "-s",
+            serial,
+            "shell",
+            "am",
+            "broadcast",
+            "-a",
+            "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+            "-d",
+            &file_uri,
+        ])
+        .output();
+
+    Ok(safe_name)
+}
+
+/// Temperature threshold (°C) strictly above which Drust Cast triggers an Overheat reminder.
+pub const OVERHEAT_THRESHOLD_C: f32 = 44.0;
+/// Hysteresis cooldown threshold (°C) to reset the overheat alert state.
+pub const OVERHEAT_RESET_C: f32 = 42.5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThermalZone {
+    Normal,
+    Warm,
+    Overheat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BatteryThermalInfo {
+    pub level_pct: u8,
+    pub temp_c: f32,
+    pub charging: bool,
+}
+
+impl BatteryThermalInfo {
+    pub fn thermal_zone(self) -> ThermalZone {
+        if self.temp_c > OVERHEAT_THRESHOLD_C {
+            ThermalZone::Overheat
+        } else if self.temp_c >= 40.0 {
+            ThermalZone::Warm
+        } else {
+            ThermalZone::Normal
+        }
+    }
+
+    pub fn is_overheat(self) -> bool {
+        self.temp_c > OVERHEAT_THRESHOLD_C
+    }
+
+    pub fn prefix(self) -> &'static str {
+        if self.charging {
+            "CHG"
+        } else {
+            "BAT"
+        }
+    }
+}
+
+/// Parses `adb shell dumpsys battery` output into battery %, temperature (°C), and charging state.
+pub fn parse_dumpsys_battery(raw: &str) -> Option<BatteryThermalInfo> {
+    let mut level: Option<u8> = None;
+    let mut temp_tenths: Option<i32> = None;
+    let mut charging = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some((key, val)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        match key {
+            "level" => {
+                if let Ok(v) = val.parse::<u16>() {
+                    level = Some(v.min(100) as u8);
+                }
+            }
+            "temperature" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    temp_tenths = Some(v);
+                }
+            }
+            "status" => {
+                // Android BatteryManager: 2 = CHARGING, 5 = FULL
+                if val == "2" {
+                    charging = true;
+                }
+            }
+            "AC powered" | "USB powered" | "Wireless powered" => {
+                if val.eq_ignore_ascii_case("true") {
+                    charging = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let level_pct = level?;
+    let temp_c = temp_tenths? as f32 / 10.0;
+    if !(-20.0..=120.0).contains(&temp_c) {
+        return None;
+    }
+
+    Some(BatteryThermalInfo {
+        level_pct,
+        temp_c,
+        charging,
+    })
+}
+
+/// Queries live battery & temperature telemetry from an Android device via `dumpsys battery`.
+pub fn query_battery_thermal(adb_path: &Path, serial: &str) -> Option<BatteryThermalInfo> {
+    let output = create_hidden_command(adb_path)
+        .args(["-s", serial, "shell", "dumpsys", "battery"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_dumpsys_battery(&stdout)
+}
+
 pub fn switch_usb_to_wifi(adb_path: &Path, serial: &str) -> Result<String, String> {
     let route_out = create_hidden_command(adb_path)
         .args(["-s", serial, "shell", "ip", "route"])
@@ -576,5 +882,61 @@ R5CT123456A            unauthorized transport_id:3
             Some("192.168.50.88".to_string())
         );
         assert_eq!(extract_wlan_ip(empty_route, None), None);
+    }
+
+    #[test]
+    fn parses_mdns_services_and_sanitizes_filenames() {
+        let sample = "\
+List of discovered mdns services
+ADB_WIFI_1A2B3C4D\t_adb-tls-pairing._tcp\t192.168.1.50:37123
+adb-R5CT123456A-aBcDeF\t_adb-tls-connect._tcp\t192.168.1.50:41235
+";
+        let services = parse_mdns_services(sample);
+        assert_eq!(services.len(), 2);
+        assert!(services[0].is_pairing());
+        assert_eq!(services[0].instance_name, "ADB_WIFI_1A2B3C4D");
+        assert_eq!(services[0].endpoint, "192.168.1.50:37123");
+        assert!(services[1].is_connect());
+        assert_eq!(services[1].host, "192.168.1.50");
+        assert_eq!(services[1].port, 41235);
+
+        assert_eq!(sanitize_android_filename("game_v1.2.apk"), "game_v1.2.apk");
+        assert_eq!(sanitize_android_filename("../evil;rm -rf.png"), "evilrm -rf.png");
+        assert_eq!(sanitize_android_filename("..."), "drust-file.bin");
+    }
+
+    #[test]
+    fn parses_dumpsys_battery_and_thermal_zones() {
+        let normal_raw = "\
+Current Battery Service state:
+  AC powered: false
+  USB powered: true
+  Wireless powered: false
+  status: 2
+  level: 84
+  scale: 100
+  temperature: 385
+";
+        let info = parse_dumpsys_battery(normal_raw).expect("parse normal");
+        assert_eq!(info.level_pct, 84);
+        assert!((info.temp_c - 38.5).abs() < 0.01);
+        assert!(info.charging);
+        assert_eq!(info.thermal_zone(), ThermalZone::Normal);
+        assert!(!info.is_overheat());
+
+        // Boundary: 44.0°C is Warm, NOT Overheat (> 44.0°C)
+        let boundary_raw = "  level: 50\n  temperature: 440\n";
+        let b = parse_dumpsys_battery(boundary_raw).expect("parse boundary");
+        assert_eq!(b.thermal_zone(), ThermalZone::Warm);
+        assert!(!b.is_overheat());
+
+        // Overheat: 44.1°C+ triggers Overheat
+        let hot_raw = "  level: 41\n  temperature: 446\n  status: 3\n";
+        let hot = parse_dumpsys_battery(hot_raw).expect("parse hot");
+        assert_eq!(hot.thermal_zone(), ThermalZone::Overheat);
+        assert!(hot.is_overheat());
+        assert!(!hot.charging);
+
+        assert!(parse_dumpsys_battery("garbage output").is_none());
     }
 }

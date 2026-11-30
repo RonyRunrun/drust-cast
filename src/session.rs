@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -105,6 +105,9 @@ pub struct CastSession {
     profile: EncodingProfile,
     stay_awake: bool,
     turn_screen_off: Arc<AtomicBool>,
+    clipboard_autosync: Arc<AtomicBool>,
+    last_synced_clipboard: Arc<Mutex<String>>,
+    clipboard_seq: Arc<AtomicU64>,
     audio_device: Option<String>,
     audio_volume: f32,
     audio_muted: bool,
@@ -171,6 +174,9 @@ impl CastSession {
             profile,
             stay_awake: config.stay_awake,
             turn_screen_off: Arc::new(AtomicBool::new(config.turn_screen_off)),
+            clipboard_autosync: Arc::new(AtomicBool::new(config.clipboard_autosync)),
+            last_synced_clipboard: Arc::new(Mutex::new(String::new())),
+            clipboard_seq: Arc::new(AtomicU64::new(1)),
             audio_device: config.audio_output_device.clone(),
             audio_volume: config.audio_volume,
             audio_muted: config.audio_muted,
@@ -204,6 +210,9 @@ impl CastSession {
         let profile = self.profile.clone();
         let stay_awake = self.stay_awake;
         let turn_screen_off = Arc::clone(&self.turn_screen_off);
+        let clipboard_autosync = Arc::clone(&self.clipboard_autosync);
+        let last_synced_clipboard = Arc::clone(&self.last_synced_clipboard);
+        let clipboard_seq = Arc::clone(&self.clipboard_seq);
         let audio_device = self.audio_device.clone();
         let audio_volume = self.audio_volume;
         let audio_muted = self.audio_muted;
@@ -241,6 +250,9 @@ impl CastSession {
                         current_codec,
                         stay_awake,
                         &turn_screen_off,
+                        &clipboard_autosync,
+                        &last_synced_clipboard,
+                        &clipboard_seq,
                         audio_device.as_deref(),
                         audio_volume,
                         audio_muted,
@@ -541,6 +553,36 @@ impl CastSession {
         self.send_keycode_tap(scrcpy_protocol::KEYCODE_HOME, scrcpy_protocol::AMETA_NONE);
     }
 
+    pub fn set_clipboard_autosync(&self, enabled: bool) {
+        self.clipboard_autosync.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Sends current PC text clipboard to Android and pastes immediately (`SET_CLIPBOARD`, `paste=true`).
+    /// Falls back to `KEYCODE_V + CTRL` if clipboard sync is disabled or PC clipboard has no text.
+    pub fn paste_pc_clipboard(&self) {
+        if self.clipboard_autosync.load(Ordering::SeqCst) {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                if let Ok(text) = cb.get_text() {
+                    if !text.is_empty() {
+                        let capped = scrcpy_protocol::truncate_utf8_bytes(
+                            &text,
+                            scrcpy_protocol::MAX_CLIPBOARD_BYTES,
+                        )
+                        .to_string();
+                        if let Ok(mut last) = self.last_synced_clipboard.lock() {
+                            *last = capped.clone();
+                        }
+                        let seq = self.clipboard_seq.fetch_add(1, Ordering::Relaxed);
+                        let msg = scrcpy_protocol::build_set_clipboard_msg(seq, true, &capped);
+                        self.send_control_bytes(&msg);
+                        return;
+                    }
+                }
+            }
+        }
+        self.send_keycode_tap(scrcpy_protocol::KEYCODE_V, scrcpy_protocol::AMETA_CTRL_ON);
+    }
+
     pub fn send_recents(&self) {
         self.send_keycode_tap(
             scrcpy_protocol::KEYCODE_APP_SWITCH,
@@ -622,6 +664,9 @@ fn run_single_attempt(
     video_codec: VideoCodec,
     stay_awake: bool,
     turn_screen_off: &Arc<AtomicBool>,
+    clipboard_autosync: &Arc<AtomicBool>,
+    last_synced_clipboard: &Arc<Mutex<String>>,
+    clipboard_seq: &Arc<AtomicU64>,
     audio_device: Option<&str>,
     audio_volume: f32,
     audio_muted: bool,
@@ -671,6 +716,7 @@ fn run_single_attempt(
         audio_codec: profile.audio_codec,
         audio_bit_rate: profile.audio_bitrate_bps(),
         stay_awake,
+        clipboard_autosync: clipboard_autosync.load(Ordering::SeqCst),
         turn_screen_off: turn_screen_off.load(Ordering::SeqCst),
     };
 
@@ -746,9 +792,194 @@ fn run_single_attempt(
         let _ = ctrl_socket.write_all(&scrcpy_protocol::build_set_display_power_msg(false));
         let _ = ctrl_socket.flush();
     }
+    let ctrl_read_clone = ctrl_socket.try_clone().ok();
+    let ctrl_sock_shutdown = ctrl_socket.try_clone().ok();
     if let Ok(mut holder) = control_stream_holder.lock() {
         *holder = Some(ctrl_socket);
     }
+
+    // Start 2-way clipboard threads (Android -> PC reader & PC -> Android watcher).
+    let ctrl_stop = Arc::new(AtomicBool::new(false));
+    let ctrl_reader_thread = ctrl_read_clone.map(|mut r_sock| {
+        let c_stop = Arc::clone(&ctrl_stop);
+        let g_stop = Arc::clone(stop_requested);
+        let c_enabled = Arc::clone(clipboard_autosync);
+        let c_last = Arc::clone(last_synced_clipboard);
+        thread::Builder::new()
+            .name("drust-ctrl-reader".to_string())
+            .spawn(move || {
+                while !c_stop.load(Ordering::SeqCst) && !g_stop.load(Ordering::SeqCst) {
+                    let mut type_buf = [0u8; 1];
+                    if read_exact_interruptible(&mut r_sock, &mut type_buf, &[&c_stop, &g_stop])
+                        .is_err()
+                    {
+                        break;
+                    }
+                    match type_buf[0] {
+                        scrcpy_protocol::SC_DEVICE_MSG_TYPE_CLIPBOARD => {
+                            let mut len_buf = [0u8; 4];
+                            if read_exact_interruptible(
+                                &mut r_sock,
+                                &mut len_buf,
+                                &[&c_stop, &g_stop],
+                            )
+                            .is_err()
+                            {
+                                break;
+                            }
+                            let len = u32::from_be_bytes(len_buf) as usize;
+                            if len == 0 {
+                                continue;
+                            }
+                            if len > scrcpy_protocol::MAX_CLIPBOARD_BYTES * 2 {
+                                // Guard against corrupt/excessive allocation.
+                                break;
+                            }
+                            let mut data = vec![0u8; len];
+                            if read_exact_interruptible(&mut r_sock, &mut data, &[&c_stop, &g_stop])
+                                .is_err()
+                            {
+                                break;
+                            }
+                            if c_enabled.load(Ordering::SeqCst) {
+                                let raw_text = String::from_utf8_lossy(&data);
+                                let text = scrcpy_protocol::truncate_utf8_bytes(
+                                    &raw_text,
+                                    scrcpy_protocol::MAX_CLIPBOARD_BYTES,
+                                )
+                                .to_string();
+                                if !text.is_empty() {
+                                    let is_duplicate = c_last
+                                        .lock()
+                                        .map(|last| *last == text)
+                                        .unwrap_or(false);
+                                    if !is_duplicate {
+                                        if let Ok(mut last) = c_last.lock() {
+                                            *last = text.clone();
+                                        }
+                                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                                            if let Err(e) = cb.set_text(text) {
+                                                log::debug!(
+                                                    "Failed to write Android clipboard to PC: {}",
+                                                    e
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        scrcpy_protocol::SC_DEVICE_MSG_TYPE_ACK_CLIPBOARD => {
+                            let mut seq_buf = [0u8; 8];
+                            if read_exact_interruptible(
+                                &mut r_sock,
+                                &mut seq_buf,
+                                &[&c_stop, &g_stop],
+                            )
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        scrcpy_protocol::SC_DEVICE_MSG_TYPE_UHID_OUTPUT => {
+                            let mut hdr = [0u8; 4];
+                            if read_exact_interruptible(&mut r_sock, &mut hdr, &[&c_stop, &g_stop])
+                                .is_err()
+                            {
+                                break;
+                            }
+                            let len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+                            let mut skip = vec![0u8; len];
+                            if len > 0
+                                && read_exact_interruptible(
+                                    &mut r_sock,
+                                    &mut skip,
+                                    &[&c_stop, &g_stop],
+                                )
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            })
+            .ok()
+    });
+
+    let clip_watch_thread = {
+        let c_stop = Arc::clone(&ctrl_stop);
+        let g_stop = Arc::clone(stop_requested);
+        let c_enabled = Arc::clone(clipboard_autosync);
+        let c_last = Arc::clone(last_synced_clipboard);
+        let c_seq = Arc::clone(clipboard_seq);
+        let c_stream = Arc::clone(control_stream_holder);
+        thread::Builder::new()
+            .name("drust-clip-watch".to_string())
+            .spawn(move || {
+                // Seed with current PC clipboard so connecting does not unexpectedly overwrite Android clipboard.
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    if let Ok(initial) = cb.get_text() {
+                        let capped = scrcpy_protocol::truncate_utf8_bytes(
+                            &initial,
+                            scrcpy_protocol::MAX_CLIPBOARD_BYTES,
+                        )
+                        .to_string();
+                        if let Ok(mut last) = c_last.lock() {
+                            if last.is_empty() {
+                                *last = capped;
+                            }
+                        }
+                    }
+                }
+                while !c_stop.load(Ordering::SeqCst) && !g_stop.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(500));
+                    if c_stop.load(Ordering::SeqCst)
+                        || g_stop.load(Ordering::SeqCst)
+                        || !c_enabled.load(Ordering::SeqCst)
+                    {
+                        continue;
+                    }
+                    let Ok(mut cb) = arboard::Clipboard::new() else {
+                        continue;
+                    };
+                    let Ok(text) = cb.get_text() else {
+                        continue;
+                    };
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let capped = scrcpy_protocol::truncate_utf8_bytes(
+                        &text,
+                        scrcpy_protocol::MAX_CLIPBOARD_BYTES,
+                    )
+                    .to_string();
+                    let changed = c_last
+                        .lock()
+                        .map(|mut last| {
+                            if *last != capped {
+                                *last = capped.clone();
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if changed {
+                        let seq = c_seq.fetch_add(1, Ordering::Relaxed);
+                        let msg = scrcpy_protocol::build_set_clipboard_msg(seq, false, &capped);
+                        if let Ok(mut guard) = c_stream.lock() {
+                            if let Some(ref mut stream) = *guard {
+                                let _ = stream.write_all(&msg);
+                                let _ = stream.flush();
+                            }
+                        }
+                    }
+                }
+            })
+            .ok()
+    };
 
     // Start video decoder
     let ctx_for_video = ctx.clone();
@@ -948,11 +1179,21 @@ fn run_single_attempt(
     }
 
     audio_stop.store(true, Ordering::SeqCst);
+    ctrl_stop.store(true, Ordering::SeqCst);
     if let Some(ref sock) = audio_sock_shutdown {
+        let _ = sock.shutdown(Shutdown::Both);
+    }
+    if let Some(ref sock) = ctrl_sock_shutdown {
         let _ = sock.shutdown(Shutdown::Both);
     }
     video_decoder.stop();
     if let Some(h) = audio_thread {
+        let _ = h.join();
+    }
+    if let Some(Some(h)) = ctrl_reader_thread {
+        let _ = h.join();
+    }
+    if let Some(h) = clip_watch_thread {
         let _ = h.join();
     }
 

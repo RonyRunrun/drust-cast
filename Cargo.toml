@@ -1,6 +1,6 @@
 [package]
 name = "drust-cast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["RonyRunrun <masronfast@gmail.com>"]
 description = "Low-latency native Rust Android screen & audio caster for live streamers"
@@ -22,6 +22,8 @@ serde_json = "1"
 rfd = "0.15"
 directories = "5"
 log = "0.4"
+arboard = "3"
+qrcode = { version = "0.14", default-features = false }
 
 [profile.release]
 opt-level = 3

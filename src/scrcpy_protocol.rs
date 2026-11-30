@@ -19,8 +19,18 @@ pub const SC_CONTROL_MSG_TYPE_INJECT_TEXT: u8 = 1;
 pub const SC_CONTROL_MSG_TYPE_INJECT_TOUCH_EVENT: u8 = 2;
 pub const SC_CONTROL_MSG_TYPE_INJECT_SCROLL_EVENT: u8 = 3;
 pub const SC_CONTROL_MSG_TYPE_BACK_OR_SCREEN_ON: u8 = 4;
+/// Control message type for setting Android clipboard (and optional instant paste).
+pub const SC_CONTROL_MSG_TYPE_SET_CLIPBOARD: u8 = 9;
 /// Control message type for toggling Android display power (`0` = off, `1` = on).
 pub const SC_CONTROL_MSG_TYPE_SET_DISPLAY_POWER: u8 = 10;
+
+/// Device-to-client message types sent over the scrcpy control socket.
+pub const SC_DEVICE_MSG_TYPE_CLIPBOARD: u8 = 0;
+pub const SC_DEVICE_MSG_TYPE_ACK_CLIPBOARD: u8 = 1;
+pub const SC_DEVICE_MSG_TYPE_UHID_OUTPUT: u8 = 2;
+
+/// Maximum UTF-8 byte length synced via clipboard (256 KB safety cap).
+pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
 
 /// Generic finger pointer ID (`u64::MAX`) for universal touch compatibility across Android apps & games.
 pub const POINTER_ID_GENERIC_FINGER: u64 = 0xFFFF_FFFF_FFFF_FFFF;
@@ -112,6 +122,7 @@ pub struct ScrcpyLaunchOptions {
     pub audio_codec: AudioCodec,
     pub audio_bit_rate: u32,
     pub stay_awake: bool,
+    pub clipboard_autosync: bool,
     #[allow(dead_code)]
     pub turn_screen_off: bool,
 }
@@ -141,6 +152,7 @@ impl ScrcpyLaunchOptions {
             format!("video_bit_rate={}", self.video_bit_rate),
             format!("max_fps={}", self.max_fps),
             format!("stay_awake={}", self.stay_awake),
+            format!("clipboard_autosync={}", self.clipboard_autosync),
             "power_off_on_close=false".to_string(),
         ];
 
@@ -386,6 +398,20 @@ pub fn build_back_or_screen_on_msg(action: u8) -> [u8; 2] {
     [SC_CONTROL_MSG_TYPE_BACK_OR_SCREEN_ON, action]
 }
 
+/// Builds the `SC_CONTROL_MSG_TYPE_SET_CLIPBOARD` (type 9) message for scrcpy-server v3.3.4:
+/// `[9, sequence(u64 BE), paste(u8), len(u32 BE), utf8_bytes...]` capped at `MAX_CLIPBOARD_BYTES`.
+pub fn build_set_clipboard_msg(sequence: u64, paste: bool, text: &str) -> Vec<u8> {
+    let truncated = truncate_utf8_bytes(text, MAX_CLIPBOARD_BYTES);
+    let bytes = truncated.as_bytes();
+    let mut buf = Vec::with_capacity(1 + 8 + 1 + 4 + bytes.len());
+    buf.push(SC_CONTROL_MSG_TYPE_SET_CLIPBOARD);
+    buf.extend_from_slice(&sequence.to_be_bytes());
+    buf.push(if paste { 1 } else { 0 });
+    buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    buf.extend_from_slice(bytes);
+    buf
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,12 +474,14 @@ mod tests {
             audio_codec: AudioCodec::Opus,
             audio_bit_rate: 128_000,
             stay_awake: true,
+            clipboard_autosync: true,
             turn_screen_off: false,
         };
         assert_eq!(opts.abstract_socket_name(), "scrcpy_0abcdef1");
         let args = opts.build_server_args("3.1");
         assert_eq!(args[0], "3.1");
         assert!(args.contains(&"tunnel_forward=true".to_string()));
+        assert!(args.contains(&"clipboard_autosync=true".to_string()));
         assert!(args.contains(&"video_codec=h264".to_string()));
         assert!(args.contains(&"audio_codec=opus".to_string()));
         assert!(args.contains(&"max_size=1920".to_string()));
@@ -529,5 +557,21 @@ mod tests {
         // 5. BACK_OR_SCREEN_ON (2 bytes)
         let back = build_back_or_screen_on_msg(AKEY_EVENT_ACTION_UP);
         assert_eq!(back, [SC_CONTROL_MSG_TYPE_BACK_OR_SCREEN_ON, AKEY_EVENT_ACTION_UP]);
+    }
+
+    #[test]
+    fn encodes_set_clipboard_message_with_utf8_cap() {
+        let msg = build_set_clipboard_msg(42, true, "Drust Cast!");
+        assert_eq!(msg[0], SC_CONTROL_MSG_TYPE_SET_CLIPBOARD);
+        assert_eq!(u64::from_be_bytes(msg[1..9].try_into().unwrap()), 42);
+        assert_eq!(msg[9], 1);
+        assert_eq!(u32::from_be_bytes(msg[10..14].try_into().unwrap()), 11);
+        assert_eq!(&msg[14..], b"Drust Cast!");
+
+        let oversized = "a".repeat(MAX_CLIPBOARD_BYTES + 500);
+        let capped = build_set_clipboard_msg(1, false, &oversized);
+        assert_eq!(capped[9], 0);
+        let len = u32::from_be_bytes(capped[10..14].try_into().unwrap()) as usize;
+        assert_eq!(len, MAX_CLIPBOARD_BYTES);
     }
 }

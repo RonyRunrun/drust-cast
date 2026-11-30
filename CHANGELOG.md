@@ -2,6 +2,18 @@
 
 All notable changes to **Drust Cast** are documented in this file.
 
+## [0.2.0] — 2026-11-30
+
+### Added
+- **In-App Wireless Pairing (Android 11+):** Upgraded `Connect via Wi-Fi` modal with a dedicated **Pair Device** tab supporting both **6-Digit Pairing Code** (`IP:PAIR_PORT` + 6-digit code) and **QR Code Pairing** (`WIFI:T:ADB;S:studio-...;P:...;;`) with automatic `adb mdns services` discovery and **1-Click Connect** for discovered Wireless Debugging devices.
+- **2-Way Clipboard Sync (PC ↔ Android):** Real-time bidirectional text clipboard sync via `scrcpy-server` v3.3.4 with echo-loop prevention, 256 KB UTF-8 safety cap, instant **`Ctrl+V`** PC clipboard paste on the casting canvas, and a **`Clipboard Auto-Sync`** privacy toggle in Settings.
+- **Drag-and-Drop File & APK Transfer:** Drag `.apk` files onto the Combined Stage or Separate Viewport to auto-install (`adb install -r`), or drop images/videos/documents to push directly to `/sdcard/Download/` with automatic Android MediaScanner refresh — complete with an Obsidian Glass + Ice Cyan drop overlay and non-blocking transfer toasts.
+- **Live Battery & Thermal Monitor (°C) + Overheat Guard (`> 44°C`):** Real-time non-blocking battery %, charging state, and temperature readout in the Left Sidebar `Live Status` card, Floating Glass Control Dock, and Separate Viewport Hover HUD — with semantic color zones (Normal `<40°C`, Warm `40–44°C`, Overheat `>44°C`) and an automatic Overheat Reminder toast (90s anti-spam cooldown + `<=42.5°C` hysteresis reset).
+
+### Improved
+- **Live Status Card Polish:** Fixed-height pixel-aligned layout for the battery/thermal pill, 14-LED stereo VU meter, and solid coral-crimson `Stop` button.
+- **Visible App Version:** Window title bar and sidebar brand header now display the live app version (`v0.2.0`).
+
 ## [0.1.0] — 2026-11-29
 
 ### Added

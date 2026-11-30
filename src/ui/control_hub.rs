@@ -149,7 +149,7 @@ fn render_nav_rail_contents(app: &mut DrustCastApp, ui: &mut egui::Ui, compact: 
                 let (mark_rect, resp) =
                     ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
                 icons::paint_brand_mark(ui.painter(), mark_rect);
-                resp.on_hover_text("Drust Cast");
+                resp.on_hover_text(format!("Drust Cast v{}", env!("CARGO_PKG_VERSION")));
             });
         } else {
             ui.allocate_ui_with_layout(
@@ -159,12 +159,21 @@ fn render_nav_rail_contents(app: &mut DrustCastApp, ui: &mut egui::Ui, compact: 
                     let (mark_rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
                     icons::paint_brand_mark(ui.painter(), mark_rect);
                     ui.add_space(8.0);
-                    ui.label(
-                        RichText::new("Drust Cast")
-                            .size(16.0)
-                            .strong()
-                            .color(DrustColors::TEXT_PRIMARY),
-                    );
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(
+                            RichText::new("Drust Cast")
+                                .size(15.5)
+                                .strong()
+                                .color(DrustColors::TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                .monospace()
+                                .size(10.0)
+                                .color(DrustColors::TEXT_MUTED),
+                        );
+                    });
                 },
             );
         }
@@ -316,19 +325,48 @@ fn render_nav_rail_contents(app: &mut DrustCastApp, ui: &mut egui::Ui, compact: 
                         ui.add_space(6.0);
 
                         // Compact Live status tile (click -> Stage)
+                        let is_hot = app
+                            .battery_thermal
+                            .map(|b| b.is_overheat())
+                            .unwrap_or(false);
+                        let compact_dot = if is_hot {
+                            DrustColors::STATUS_RED
+                        } else {
+                            dot_color
+                        };
+                        let compact_border = if is_hot {
+                            DrustColors::STATUS_RED
+                        } else {
+                            border_color
+                        };
                         let (tile_rect, tile_resp) =
                             ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
                         ui.painter().rect(
                             tile_rect,
                             Rounding::same(8.0),
                             DrustColors::BG_SURFACE,
-                            Stroke::new(1.0_f32, border_color),
+                            Stroke::new(1.0_f32, compact_border),
                         );
                         ui.painter()
-                            .circle_filled(tile_rect.center(), 4.5, dot_color);
+                            .circle_filled(tile_rect.center(), 4.5, compact_dot);
+                        let bat_tip = app
+                            .battery_thermal
+                            .map(|b| {
+                                if b.is_overheat() {
+                                    format!(
+                                        "\n{} {}% · {:.1}°C (OVERHEAT > 44°C)",
+                                        b.prefix(),
+                                        b.level_pct,
+                                        b.temp_c
+                                    )
+                                } else {
+                                    format!("\n{} {}% · {:.1}°C", b.prefix(), b.level_pct, b.temp_c)
+                                }
+                            })
+                            .unwrap_or_default();
                         let tip = format!(
-                            "{}\n{:.0} FPS · {} ms\nClick to view Stage",
-                            model, tel.fps, tel.latency_ms
+                            "{}\n{:.0} FPS · {} ms{}\nClick to view Stage",
+                            model, tel.fps, tel.latency_ms, bat_tip
                         );
                         if tile_resp.on_hover_text(tip).clicked() {
                             app.active_tab = NavTab::Stage;
@@ -337,9 +375,19 @@ fn render_nav_rail_contents(app: &mut DrustCastApp, ui: &mut egui::Ui, compact: 
                         ui.add_space(12.0);
                         let (vu_l, vu_r) = tel.audio_levels;
                         let card_w = ui.available_width();
-                        // Fixed compact height (152px) so Stop button sits 100% cleanly inside the box!
+                        let is_hot = app
+                            .battery_thermal
+                            .map(|b| b.is_overheat())
+                            .unwrap_or(false);
+                        let card_border = if is_hot {
+                            DrustColors::STATUS_RED
+                        } else {
+                            border_color
+                        };
+                        // Fixed compact height (172px) with explicit row heights & 10px bottom breathing room
+                        // so Battery/Thermal pill, VU Meter, and Stop button align flush and never overflow.
                         ui.allocate_ui_with_layout(
-                            vec2(card_w, 152.0),
+                            vec2(card_w, 172.0),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 let card_rect = ui.available_rect_before_wrap();
@@ -348,27 +396,35 @@ fn render_nav_rail_contents(app: &mut DrustCastApp, ui: &mut egui::Ui, compact: 
                                     card_rect,
                                     10.0,
                                     DrustColors::BG_SURFACE,
-                                    border_color,
+                                    card_border,
                                     false,
                                 );
 
                                 egui::Frame::none()
                                     .inner_margin(Margin::same(10.0))
                                     .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
+                                        let inner_w = (card_w - 20.0).max(80.0);
+                                        ui.set_width(inner_w);
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+
                                         let upper_resp = ui
                                             .vertical(|ui| {
-                                                // Row 1: Emerald live dot + "Live Status" header
+                                                ui.spacing_mut().item_spacing.y = 0.0;
+                                                // Row 1: Emerald/Crimson live dot + "Live Status" header (16px)
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 6.0;
                                                     let (dot_r, _) = ui.allocate_exact_size(
-                                                        vec2(7.0, 7.0),
+                                                        vec2(7.0, 16.0),
                                                         Sense::hover(),
                                                     );
                                                     ui.painter().circle_filled(
                                                         dot_r.center(),
                                                         3.5,
-                                                        dot_color,
+                                                        if is_hot {
+                                                            DrustColors::STATUS_RED
+                                                        } else {
+                                                            dot_color
+                                                        },
                                                     );
                                                     ui.label(
                                                         RichText::new("Live Status")
@@ -377,7 +433,7 @@ fn render_nav_rail_contents(app: &mut DrustCastApp, ui: &mut egui::Ui, compact: 
                                                             .color(DrustColors::TEXT_PRIMARY),
                                                     );
                                                 });
-                                                ui.add_space(2.0);
+                                                ui.add_space(4.0);
                                                 // Row 2: Device model
                                                 ui.add(
                                                     egui::Label::new(
@@ -387,8 +443,8 @@ fn render_nav_rail_contents(app: &mut DrustCastApp, ui: &mut egui::Ui, compact: 
                                                     )
                                                     .truncate(),
                                                 );
-                                                ui.add_space(2.0);
-                                                // Row 3: Telemetry
+                                                ui.add_space(3.0);
+                                                // Row 3: Telemetry (FPS · ms)
                                                 let meta = match phase {
                                                     SessionPhase::Streaming => format!(
                                                         "{:.0} FPS · {} ms",
@@ -408,10 +464,72 @@ fn render_nav_rail_contents(app: &mut DrustCastApp, ui: &mut egui::Ui, compact: 
                                                         .size(11.0)
                                                         .color(DrustColors::TEXT_MUTED),
                                                 );
-                                                ui.add_space(6.0);
-                                                // Row 4: Live Stereo Audio VU Meter (L/R 14 LEDs)
+                                                ui.add_space(7.0);
+                                                // Row 3b: Full-width Live Battery & Thermal Pill (22px exact, flush with VU & Stop)
+                                                let (bat_text, bat_fg, bat_bg, bat_bd) =
+                                                    if let Some(b) = app.battery_thermal {
+                                                        match b.thermal_zone() {
+                                                            crate::adb::ThermalZone::Overheat => (
+                                                                format!(
+                                                                    "{}% · {:.1}°C HOT!",
+                                                                    b.level_pct, b.temp_c
+                                                                ),
+                                                                DrustColors::STATUS_RED,
+                                                                DrustColors::STATUS_RED_BG,
+                                                                DrustColors::STATUS_RED_BORDER,
+                                                            ),
+                                                            crate::adb::ThermalZone::Warm => (
+                                                                format!(
+                                                                    "{} {}% · {:.1}°C",
+                                                                    b.prefix(),
+                                                                    b.level_pct,
+                                                                    b.temp_c
+                                                                ),
+                                                                DrustColors::STATUS_AMBER,
+                                                                DrustColors::STATUS_AMBER_BG,
+                                                                DrustColors::STATUS_AMBER_BORDER,
+                                                            ),
+                                                            crate::adb::ThermalZone::Normal => (
+                                                                format!(
+                                                                    "{} {}% · {:.1}°C",
+                                                                    b.prefix(),
+                                                                    b.level_pct,
+                                                                    b.temp_c
+                                                                ),
+                                                                DrustColors::STATUS_GREEN,
+                                                                DrustColors::STATUS_GREEN_BG,
+                                                                DrustColors::STATUS_GREEN_BORDER,
+                                                            ),
+                                                        }
+                                                    } else {
+                                                        (
+                                                            "BAT --% · --.-°C".to_string(),
+                                                            DrustColors::TEXT_MUTED,
+                                                            DrustColors::BG_ELEVATED,
+                                                            DrustColors::BORDER_SUBTLE,
+                                                        )
+                                                    };
+                                                let (bat_rect, _) = ui.allocate_exact_size(
+                                                    vec2(inner_w, 22.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().rect(
+                                                    bat_rect,
+                                                    Rounding::same(5.0),
+                                                    bat_bg,
+                                                    Stroke::new(1.0_f32, bat_bd),
+                                                );
+                                                ui.painter().text(
+                                                    bat_rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    bat_text,
+                                                    egui::FontId::monospace(10.5),
+                                                    bat_fg,
+                                                );
+                                                ui.add_space(8.0);
+                                                // Row 4: Full-width Live Stereo Audio VU Meter (12px exact)
                                                 let (vu_rect, _) = ui.allocate_exact_size(
-                                                    vec2(ui.available_width(), 12.0),
+                                                    vec2(inner_w, 12.0),
                                                     Sense::hover(),
                                                 );
                                                 icons::paint_stereo_vu_meter(
@@ -432,11 +550,11 @@ fn render_nav_rail_contents(app: &mut DrustCastApp, ui: &mut egui::Ui, compact: 
                                             app.active_tab = NavTab::Stage;
                                         }
 
-                                        ui.add_space(8.0);
+                                        ui.add_space(10.0);
 
-                                        // Row 5: Full-width coral-crimson Stop button with centered white label
+                                        // Row 5: Full-width crisp coral-crimson Stop button (28px exact)
                                         let (stop_r, stop_resp) = ui.allocate_exact_size(
-                                            vec2(ui.available_width(), 26.0),
+                                            vec2(inner_w, 28.0),
                                             Sense::click(),
                                         );
                                         let stop_fill = if stop_resp.hovered() {
@@ -444,13 +562,14 @@ fn render_nav_rail_contents(app: &mut DrustCastApp, ui: &mut egui::Ui, compact: 
                                         } else {
                                             DrustColors::DANGER_BTN
                                         };
-                                        icons::paint_glass_card(
-                                            ui.painter(),
+                                        ui.painter().rect(
                                             stop_r,
-                                            6.0,
+                                            Rounding::same(6.0),
                                             stop_fill,
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, 36),
-                                            false,
+                                            Stroke::new(
+                                                1.0_f32,
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+                                            ),
                                         );
                                         ui.painter().text(
                                             stop_r.center(),
@@ -1235,9 +1354,19 @@ fn render_docked_stage_live(
                             AudioStatus::VideoOnly => "No Audio",
                             AudioStatus::Off => "Audio Off",
                         };
+                        let bat_suffix = app
+                            .battery_thermal
+                            .map(|b| {
+                                if b.is_overheat() {
+                                    format!(" · {}% · {:.1}°C OVERHEAT", b.level_pct, b.temp_c)
+                                } else {
+                                    format!(" · {} {}% · {:.1}°C", b.prefix(), b.level_pct, b.temp_c)
+                                }
+                            })
+                            .unwrap_or_default();
                         let tel_str = format!(
-                            "{:.0} FPS · {} ms · {:.1} Mbps · {}",
-                            tel.fps, tel.latency_ms, tel.bitrate_mbps, audio_tag
+                            "{:.0} FPS · {} ms · {:.1} Mbps · {}{}",
+                            tel.fps, tel.latency_ms, tel.bitrate_mbps, audio_tag, bat_suffix
                         );
                         let est_w = (tel_str.len() as f32 * 6.8 + 16.0).min(row_w);
                         let pad = ((row_w - est_w) * 0.5).max(0.0);
@@ -2682,6 +2811,18 @@ fn render_settings_tab(app: &mut DrustCastApp, ui: &mut egui::Ui, narrow: bool) 
 
                     if render_toggle_row(
                         ui,
+                        "Clipboard Auto-Sync (PC <-> Android)",
+                        "Sync copied text both ways automatically while casting. Ctrl+V pastes PC clipboard directly.",
+                        &mut app.config.clipboard_autosync,
+                    ) {
+                        config_changed = true;
+                        if let Some(ref sess) = app.active_session {
+                            sess.set_clipboard_autosync(app.config.clipboard_autosync);
+                        }
+                    }
+
+                    if render_toggle_row(
+                        ui,
                         "Clean Feed Mode for OBS",
                         "Hides hover HUD in Separate Window (shortcut: Ctrl+Shift+C).",
                         &mut app.config.clean_feed,
@@ -3264,6 +3405,11 @@ fn render_toasts_only(app: &mut DrustCastApp, ui: &mut egui::Ui) {
                 DrustColors::STATUS_GREEN_BG,
                 DrustColors::STATUS_GREEN_BORDER,
                 DrustColors::STATUS_GREEN,
+            ),
+            ToastTone::Blue => (
+                DrustColors::STATUS_BLUE_BG,
+                DrustColors::STATUS_BLUE_BORDER,
+                DrustColors::STATUS_BLUE,
             ),
             ToastTone::Amber => (
                 DrustColors::STATUS_AMBER_BG,

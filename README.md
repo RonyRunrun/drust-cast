@@ -4,7 +4,7 @@
 
 **Ultra-low-latency Android-to-PC screen & audio casting built in native Rust — crafted for YouTube & TikTok live streamers and mobile gamers.**
 
-[![Release](https://img.shields.io/badge/release-v0.1.0-22D3EE?style=flat-square)](https://github.com/RonyRunrun/drust-cast/releases)
+[![Release](https://img.shields.io/badge/release-v0.2.0-22D3EE?style=flat-square)](https://github.com/RonyRunrun/drust-cast/releases)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?style=flat-square)](https://github.com/RonyRunrun/drust-cast/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-34D399?style=flat-square)](./LICENSE)
@@ -45,6 +45,12 @@ Many Android mirroring tools suffer from **noticeable video delay**, **audio des
   - Turn off your phone's physical OLED screen while casting and controlling from PC (reduces heat & battery drain), with safe `KEYCODE_WAKEUP` restore when turning it back on or stopping.
 - **Built-In Diagnostics & Crash Reporting:**
   - Persistent rotating logs, native Windows crash popup + crash report file, and 1-click **Copy Report** / **Email Report**.
+- **In-App Wireless Pairing (Android 11+):**
+  - Pair directly from the **Connect via Wi-Fi → Pair Device** tab via **6-Digit Code** or **QR Code** (`adb mdns services`), plus **1-Click Connect** for discovered Wireless Debugging devices.
+- **2-Way Clipboard Sync & Drag-and-Drop File/APK:**
+  - Automatic bidirectional PC ↔ Android text clipboard sync (`Ctrl+V` instant paste, privacy toggle in Settings) and drag-and-drop onto the stage to auto-install `.apk` files or push media/documents to `/sdcard/Download/`.
+- **Live Battery & Thermal Monitor (°C) + Overheat Guard:**
+  - Real-time battery %, charging state, and temperature readout in the sidebar, Floating Dock, and Viewport HUD — with an automatic **Overheat Reminder above 44°C**.
 
 ---
 
@@ -73,13 +79,13 @@ Many Android mirroring tools suffer from **noticeable video delay**, **audio des
 ## Quick Start (Windows)
 
 ### Option 1: All-in-One Installer (`.msi`) — Recommended (Zero Setup)
-1. Download **`DrustCast-v0.1.0-windows-x64.msi`** from [**GitHub Releases**](https://github.com/RonyRunrun/drust-cast/releases).
+1. Download **`DrustCast-v0.2.0-windows-x64.msi`** from [**GitHub Releases**](https://github.com/RonyRunrun/drust-cast/releases).
 2. Double-click the `.msi` to install (includes `drust-cast.exe`, `scrcpy-server`, `adb`, and `ffmpeg`, plus Start Menu & Desktop shortcuts).
 3. Enable **Developer Options → USB Debugging** on your Android phone and plug it in via USB.
 4. Open **Drust Cast** and click **Start Casting**.
 
 ### Option 2: Portable Archive (`.zip`) — Lightweight
-1. Download and extract **`DrustCast-v0.1.0-windows-x64.zip`** from [**GitHub Releases**](https://github.com/RonyRunrun/drust-cast/releases) (keep the `assets/` folder next to `drust-cast.exe`).
+1. Download and extract **`DrustCast-v0.2.0-windows-x64.zip`** from [**GitHub Releases**](https://github.com/RonyRunrun/drust-cast/releases) (keep the `assets/` folder next to `drust-cast.exe`).
 2. Make sure `adb` and `ffmpeg` are available in your system `PATH`.
 3. Launch `drust-cast.exe` and click **Start Casting**.
 
@@ -135,11 +141,10 @@ Output binary: `target/release/drust-cast.exe`.
 
 ## Roadmap Highlights
 
-- Wireless Debugging 6-Digit / QR Code Pairing in UI
-- Two-Way Clipboard Sync & Drag-and-Drop File/APK Install
 - Game Keymapper Overlay (WASD + Mouse Aim + Hotkeys)
 - Instant Replay 30s Clip Buffer & Panic Privacy Shield (`Ctrl+Shift+P`)
-- Live Phone Battery & Thermal Monitor (°C)
+- Phone as 4K Low-Latency Facecam (`camera` source) & Multi-Device Cast
+- Direct Spout2 / Virtual Camera Output for OBS Studio
 
 ---
 

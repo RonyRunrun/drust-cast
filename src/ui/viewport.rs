@@ -165,16 +165,39 @@ pub fn render_casting_viewport(app: &mut DrustCastApp, ctx: &egui::Context) {
                                         3.0,
                                         DrustColors::STATUS_GREEN,
                                     );
+                                    let bat_part = app
+                                        .battery_thermal
+                                        .map(|b| {
+                                            if b.is_overheat() {
+                                                format!(" | {}% | {:.1}°C HOT!", b.level_pct, b.temp_c)
+                                            } else {
+                                                format!(
+                                                    " | {} {}% | {:.1}°C",
+                                                    b.prefix(),
+                                                    b.level_pct,
+                                                    b.temp_c
+                                                )
+                                            }
+                                        })
+                                        .unwrap_or_default();
                                     let text = if avail_rect.width() < 620.0 {
-                                        format!("{:.0} FPS | {} ms", tel.fps, tel.latency_ms)
+                                        let short_bat = app
+                                            .battery_thermal
+                                            .map(|b| format!(" | {:.1}°C", b.temp_c))
+                                            .unwrap_or_default();
+                                        format!(
+                                            "{:.0} FPS | {} ms{}",
+                                            tel.fps, tel.latency_ms, short_bat
+                                        )
                                     } else {
                                         format!(
-                                            "{:.0} FPS | {} ms | {:.1} Mbps | {} | {}",
+                                            "{:.0} FPS | {} ms | {:.1} Mbps | {} | {}{}",
                                             tel.fps,
                                             tel.latency_ms,
                                             tel.bitrate_mbps,
                                             tel.connection.label(),
-                                            tel.audio_status.label()
+                                            tel.audio_status.label(),
+                                            bat_part
                                         )
                                     };
                                     ui.label(
@@ -392,6 +415,9 @@ pub fn render_casting_viewport(app: &mut DrustCastApp, ctx: &egui::Context) {
                         );
                     }
                 }
+
+                // 2b. Drag-and-Drop File & APK Overlay + Dispatch on Separate Viewport
+                app.handle_file_drop_and_overlay(viewport_ctx, avail_rect);
 
                 // 3. Connecting Overlay
                 if let SessionPhase::Connecting { device_model, step } = &phase {

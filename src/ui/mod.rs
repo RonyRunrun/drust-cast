@@ -11,12 +11,17 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::adb::{self, AndroidDevice, DevicePropsCache};
+use crate::adb::{
+    self, AndroidDevice, BatteryThermalInfo, DevicePropsCache, DeviceState, MdnsService,
+};
 use crate::audio;
-use crate::config::{normalize_wifi_endpoint, AppConfig, ViewportMode};
+use crate::config::{
+    extract_endpoint_host, normalize_pairing_code, normalize_pairing_endpoint,
+    normalize_wifi_endpoint, AppConfig, ViewportMode,
+};
 use crate::scrcpy_protocol;
 use crate::session::{CastSession, SessionEvent};
-use crate::theme::apply_drust_theme;
+use crate::theme::{apply_drust_theme, DrustColors};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NavTab {
@@ -43,8 +48,87 @@ impl NavTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastTone {
     Green,
+    Blue,
     Amber,
     Red,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WifiModalTab {
+    #[default]
+    Connect,
+    Pair,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PairMode {
+    #[default]
+    Code,
+    Qr,
+}
+
+#[derive(Debug, Clone)]
+pub struct QrPairSession {
+    pub service_name: String,
+    pub password: String,
+    pub payload: String,
+}
+
+impl QrPairSession {
+    pub fn generate(nonce: u64) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        let mut x = nanos ^ nonce.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut next_u64 = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let sid = next_u64() & 0xFFFF_FFFF;
+        // Official Android Studio Wireless Debugging QR prefix (`studio-...`) for universal OEM compatibility (including Xiaomi HyperOS).
+        let service_name = format!("studio-{:08x}", sid);
+        const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        let mut password = String::with_capacity(10);
+        for _ in 0..10 {
+            let idx = (next_u64() as usize) % ALPHABET.len();
+            password.push(ALPHABET[idx] as char);
+        }
+        let payload = format!("WIFI:T:ADB;S:{};P:{};;", service_name, password);
+        Self {
+            service_name,
+            password,
+            payload,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DropClassification {
+    pub apk_count: usize,
+    pub file_count: usize,
+    pub folder_count: usize,
+}
+
+pub fn classify_dropped_paths(paths: &[PathBuf]) -> DropClassification {
+    let mut out = DropClassification::default();
+    for p in paths {
+        if p.is_dir() {
+            out.folder_count += 1;
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("apk"))
+            .unwrap_or(false)
+        {
+            out.apk_count += 1;
+        } else {
+            out.file_count += 1;
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -70,14 +154,39 @@ pub enum BgResult {
         endpoint: String,
         result: Result<(), String>,
     },
+    WifiPaired {
+        host: Option<String>,
+        auto_connected_endpoint: Option<String>,
+        result: Result<String, String>,
+    },
+    TransferProgress(String),
+    TransferFinished {
+        installed: Vec<String>,
+        pushed: Vec<String>,
+        errors: Vec<String>,
+    },
+    BatteryThermalPolled(Option<BatteryThermalInfo>),
+    MdnsServicesPolled(Vec<MdnsService>),
 }
 
 pub enum BgCommand {
     PollNow,
     UpdateAdbPath(Option<PathBuf>),
+    SetActiveCastSerial(Option<String>),
+    SetWifiModalOpen(bool),
     ConnectWifi(String),
+    PairWifi {
+        endpoint: String,
+        code: String,
+    },
+    SetQrPairWatch(Option<(String, String)>),
     SwitchUsbToWifi(String),
     DisconnectWifi(String),
+    TransferFiles {
+        serial: String,
+        device_model: String,
+        paths: Vec<PathBuf>,
+    },
 }
 
 pub struct ViewportUiState {
@@ -131,11 +240,26 @@ pub struct DrustCastApp {
 
     // Modals
     pub show_wifi_modal: bool,
+    pub wifi_modal_tab: WifiModalTab,
+    pub wifi_pair_mode: PairMode,
     pub wifi_input: String,
+    pub wifi_pair_endpoint_input: String,
+    pub wifi_pair_code_input: String,
     pub wifi_connecting: bool,
+    pub wifi_pairing: bool,
     pub wifi_error: Option<String>,
+    pub qr_pair_session: QrPairSession,
+    pub qr_pair_watching: bool,
+    pub wifi_modal_mdns_watching: bool,
+    pub mdns_connect_services: Vec<MdnsService>,
+    pub qr_mdns_status: String,
+    qr_nonce: u64,
 
     pub show_adb_modal: bool,
+    pub transfer_in_progress: Option<String>,
+    pub battery_thermal: Option<BatteryThermalInfo>,
+    pub overheat_alert_active: bool,
+    last_overheat_toast_at: Option<Instant>,
 
     bg_tx: Sender<BgCommand>,
     bg_rx: Receiver<BgResult>,
@@ -162,6 +286,11 @@ impl DrustCastApp {
                 let mut current_adb = initial_adb;
                 let mut props_cache: HashMap<String, DevicePropsCache> = HashMap::new();
                 let mut last_poll = Instant::now() - Duration::from_secs(10);
+                let mut qr_watch: Option<(String, String)> = None;
+                let mut wifi_modal_open = false;
+                let mut last_mdns_poll = Instant::now() - Duration::from_secs(10);
+                let mut active_cast_serial: Option<String> = None;
+                let mut last_battery_poll = Instant::now() - Duration::from_secs(10);
 
                 loop {
                     // Check commands with short timeout so we poll every 2 seconds.
@@ -170,6 +299,16 @@ impl DrustCastApp {
                             current_adb = new_path;
                             props_cache.clear();
                             last_poll = Instant::now() - Duration::from_secs(10);
+                        }
+                        Ok(BgCommand::SetActiveCastSerial(serial)) => {
+                            active_cast_serial = serial;
+                            last_battery_poll = Instant::now() - Duration::from_secs(10);
+                        }
+                        Ok(BgCommand::SetWifiModalOpen(is_open)) => {
+                            wifi_modal_open = is_open;
+                            if is_open {
+                                last_mdns_poll = Instant::now() - Duration::from_secs(10);
+                            }
                         }
                         Ok(BgCommand::PollNow) => {
                             last_poll = Instant::now() - Duration::from_secs(10);
@@ -186,6 +325,37 @@ impl DrustCastApp {
                             });
                             last_poll = Instant::now() - Duration::from_secs(10);
                             poll_ctx.request_repaint();
+                        }
+                        Ok(BgCommand::PairWifi { endpoint, code }) => {
+                            let host = extract_endpoint_host(&endpoint).map(|s| s.to_string());
+                            let (res, auto_conn) = if let Some(ref adb) = current_adb {
+                                match adb::pair_wifi(adb, &endpoint, &code) {
+                                    Ok(ep) => {
+                                        thread::sleep(Duration::from_millis(700));
+                                        let discovered = host
+                                            .as_deref()
+                                            .and_then(|h| adb::discover_wifi_connect_endpoint(adb, h));
+                                        let connected = discovered.and_then(|conn_ep| {
+                                            adb::connect_wifi(adb, &conn_ep).ok()
+                                        });
+                                        (Ok(ep), connected)
+                                    }
+                                    Err(e) => (Err(e), None),
+                                }
+                            } else {
+                                (Err("ADB is not configured.".to_string()), None)
+                            };
+                            let _ = res_tx.send(BgResult::WifiPaired {
+                                host,
+                                auto_connected_endpoint: auto_conn,
+                                result: res,
+                            });
+                            last_poll = Instant::now() - Duration::from_secs(10);
+                            poll_ctx.request_repaint();
+                        }
+                        Ok(BgCommand::SetQrPairWatch(watch)) => {
+                            qr_watch = watch;
+                            last_mdns_poll = Instant::now() - Duration::from_secs(10);
                         }
                         Ok(BgCommand::SwitchUsbToWifi(serial)) => {
                             let res = if let Some(ref adb) = current_adb {
@@ -213,8 +383,133 @@ impl DrustCastApp {
                             last_poll = Instant::now() - Duration::from_secs(10);
                             poll_ctx.request_repaint();
                         }
+                        Ok(BgCommand::TransferFiles {
+                            serial,
+                            device_model,
+                            paths,
+                        }) => {
+                            let Some(adb_for_xfer) = current_adb.clone() else {
+                                let _ = res_tx.send(BgResult::TransferFinished {
+                                    installed: Vec::new(),
+                                    pushed: Vec::new(),
+                                    errors: vec!["ADB is not configured.".to_string()],
+                                });
+                                poll_ctx.request_repaint();
+                                continue;
+                            };
+                            let tx_clone = res_tx.clone();
+                            let ctx_clone = poll_ctx.clone();
+                            let _ = thread::Builder::new()
+                                .name("drust-file-transfer".to_string())
+                                .spawn(move || {
+                                    let mut installed = Vec::new();
+                                    let mut pushed = Vec::new();
+                                    let mut errors = Vec::new();
+
+                                    for path in paths {
+                                        if path.is_dir() {
+                                            continue;
+                                        }
+                                        let name = path
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().to_string())
+                                            .unwrap_or_else(|| "file".to_string());
+                                        let is_apk = path
+                                            .extension()
+                                            .and_then(|e| e.to_str())
+                                            .map(|e| e.eq_ignore_ascii_case("apk"))
+                                            .unwrap_or(false);
+
+                                        if is_apk {
+                                            let _ = tx_clone.send(BgResult::TransferProgress(
+                                                format!("Installing {} on {}...", name, device_model),
+                                            ));
+                                            ctx_clone.request_repaint();
+                                            match adb::install_apk(&adb_for_xfer, &serial, &path) {
+                                                Ok(n) => installed.push(n),
+                                                Err(e) => errors.push(e),
+                                            }
+                                        } else {
+                                            let _ = tx_clone.send(BgResult::TransferProgress(
+                                                format!(
+                                                    "Pushing {} to /sdcard/Download/...",
+                                                    name
+                                                ),
+                                            ));
+                                            ctx_clone.request_repaint();
+                                            match adb::push_file_to_downloads(
+                                                &adb_for_xfer,
+                                                &serial,
+                                                &path,
+                                            ) {
+                                                Ok(n) => pushed.push(n),
+                                                Err(e) => errors.push(e),
+                                            }
+                                        }
+                                    }
+
+                                    let _ = tx_clone.send(BgResult::TransferFinished {
+                                        installed,
+                                        pushed,
+                                        errors,
+                                    });
+                                    ctx_clone.request_repaint();
+                                });
+                        }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+
+                    if wifi_modal_open || qr_watch.is_some() {
+                        if last_mdns_poll.elapsed() >= Duration::from_millis(1200) {
+                            last_mdns_poll = Instant::now();
+                            if let Some(ref adb) = current_adb {
+                                let services = adb::list_mdns_services(adb);
+                                let _ = res_tx.send(BgResult::MdnsServicesPolled(services.clone()));
+
+                                if let Some((ref svc_name, ref pass)) = qr_watch.clone() {
+                                    let matched = services
+                                        .iter()
+                                        .find(|s| s.is_pairing() && s.instance_name == *svc_name)
+                                        .or_else(|| services.iter().find(|s| s.is_pairing()));
+                                    if let Some(svc) = matched {
+                                        log::info!(
+                                            "ADB mDNS pairing service discovered: {} at {}",
+                                            svc.instance_name,
+                                            svc.endpoint
+                                        );
+                                        let host = Some(svc.host.clone());
+                                        let pair_res = adb::pair_wifi(adb, &svc.endpoint, pass);
+                                        qr_watch = None;
+                                        let auto_conn = if pair_res.is_ok() {
+                                            thread::sleep(Duration::from_millis(700));
+                                            adb::discover_wifi_connect_endpoint(adb, &svc.host)
+                                                .and_then(|ep| adb::connect_wifi(adb, &ep).ok())
+                                        } else {
+                                            None
+                                        };
+                                        let _ = res_tx.send(BgResult::WifiPaired {
+                                            host,
+                                            auto_connected_endpoint: auto_conn,
+                                            result: pair_res,
+                                        });
+                                        last_poll = Instant::now() - Duration::from_secs(10);
+                                    }
+                                }
+                                poll_ctx.request_repaint();
+                            }
+                        }
+                    }
+
+                    if let Some(ref serial) = active_cast_serial {
+                        if last_battery_poll.elapsed() >= Duration::from_secs(5) {
+                            last_battery_poll = Instant::now();
+                            if let Some(ref adb) = current_adb {
+                                let info = adb::query_battery_thermal(adb, serial);
+                                let _ = res_tx.send(BgResult::BatteryThermalPolled(info));
+                                poll_ctx.request_repaint();
+                            }
+                        }
                     }
 
                     if last_poll.elapsed() >= Duration::from_secs(2) {
@@ -248,10 +543,26 @@ impl DrustCastApp {
             video_dirty: false,
             video_saved_at: None,
             show_wifi_modal: false,
+            wifi_modal_tab: WifiModalTab::Connect,
+            wifi_pair_mode: PairMode::Code,
             wifi_input: String::new(),
+            wifi_pair_endpoint_input: String::new(),
+            wifi_pair_code_input: String::new(),
             wifi_connecting: false,
+            wifi_pairing: false,
             wifi_error: None,
+            qr_pair_session: QrPairSession::generate(1),
+            qr_pair_watching: false,
+            wifi_modal_mdns_watching: false,
+            mdns_connect_services: Vec::new(),
+            qr_mdns_status: "Listening via ADB mDNS — Scan on Android Wireless Debugging"
+                .to_string(),
+            qr_nonce: 2,
             show_adb_modal: false,
+            transfer_in_progress: None,
+            battery_thermal: None,
+            overheat_alert_active: false,
+            last_overheat_toast_at: None,
             bg_tx: cmd_tx,
             bg_rx: res_rx,
         }
@@ -467,6 +778,252 @@ impl DrustCastApp {
         let _ = self.bg_tx.send(BgCommand::ConnectWifi(endpoint));
     }
 
+    pub fn start_wifi_pair(&mut self, raw_endpoint: &str, raw_code: &str) {
+        let Some(endpoint) = normalize_pairing_endpoint(raw_endpoint) else {
+            self.wifi_error = Some(
+                "Enter a valid pairing IP:PORT (e.g. 192.168.1.50:37123). Port is required."
+                    .to_string(),
+            );
+            return;
+        };
+        let Some(code) = normalize_pairing_code(raw_code) else {
+            self.wifi_error = Some(
+                "Enter a valid 6-digit Wireless Debugging pairing code (e.g. 482910).".to_string(),
+            );
+            return;
+        };
+        self.wifi_pairing = true;
+        self.wifi_error = None;
+        let _ = self.bg_tx.send(BgCommand::PairWifi { endpoint, code });
+    }
+
+    pub fn set_qr_pair_watch(&mut self, enabled: bool) {
+        if enabled {
+            if !self.qr_pair_watching {
+                self.qr_pair_watching = true;
+                let _ = self.bg_tx.send(BgCommand::SetQrPairWatch(Some((
+                    self.qr_pair_session.service_name.clone(),
+                    self.qr_pair_session.password.clone(),
+                ))));
+            }
+        } else if self.qr_pair_watching {
+            self.qr_pair_watching = false;
+            let _ = self.bg_tx.send(BgCommand::SetQrPairWatch(None));
+        }
+    }
+
+    pub fn regenerate_qr_pair(&mut self) {
+        self.qr_nonce = self.qr_nonce.wrapping_add(1);
+        self.qr_pair_session = QrPairSession::generate(self.qr_nonce);
+        self.wifi_error = None;
+        if self.qr_pair_watching {
+            let _ = self.bg_tx.send(BgCommand::SetQrPairWatch(Some((
+                self.qr_pair_session.service_name.clone(),
+                self.qr_pair_session.password.clone(),
+            ))));
+        }
+    }
+
+    pub fn set_wifi_modal_mdns_watch(&mut self, open: bool) {
+        if self.wifi_modal_mdns_watching != open {
+            self.wifi_modal_mdns_watching = open;
+            let _ = self.bg_tx.send(BgCommand::SetWifiModalOpen(open));
+        }
+    }
+
+    pub fn close_wifi_modal(&mut self) {
+        self.show_wifi_modal = false;
+        self.wifi_error = None;
+        self.set_qr_pair_watch(false);
+        self.set_wifi_modal_mdns_watch(false);
+    }
+
+    pub fn resolve_drop_target_device(&self) -> Option<(String, String)> {
+        if let Some(ref session) = self.active_session {
+            return Some((session.device.serial.clone(), session.device.model.clone()));
+        }
+        self.devices
+            .iter()
+            .find(|d| d.state == DeviceState::Online)
+            .map(|d| (d.serial.clone(), d.model.clone()))
+    }
+
+    /// Renders the Obsidian Glass + Ice Cyan drag-and-drop overlay when files are hovered
+    /// and dispatches background APK install / `/sdcard/Download/` push on drop.
+    pub fn handle_file_drop_and_overlay(&mut self, ctx: &egui::Context, overlay_rect: egui::Rect) {
+        let hovered_paths: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .hovered_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        let hovered_any = ctx.input(|i| !i.raw.hovered_files.is_empty());
+
+        if hovered_any {
+            let target = self.resolve_drop_target_device();
+            let class = classify_dropped_paths(&hovered_paths);
+            let total_count = ctx.input(|i| i.raw.hovered_files.len());
+
+            let (badge, title, accent_color) = if target.is_none() {
+                (
+                    "NO ONLINE DEVICE",
+                    "Connect or start casting a device first".to_string(),
+                    DrustColors::STATUS_AMBER,
+                )
+            } else if class.apk_count > 0 && class.file_count == 0 {
+                (
+                    "APK AUTO-INSTALL",
+                    format!(
+                        "Drop to Install APK ({} {})",
+                        class.apk_count,
+                        if class.apk_count == 1 { "file" } else { "files" }
+                    ),
+                    DrustColors::ACCENT_TEXT,
+                )
+            } else if class.apk_count > 0 && class.file_count > 0 {
+                (
+                    "APK & FILE TRANSFER",
+                    format!("Drop to Install & Push ({} files)", class.apk_count + class.file_count),
+                    DrustColors::ACCENT_TEXT,
+                )
+            } else {
+                let n = if class.file_count > 0 {
+                    class.file_count
+                } else {
+                    total_count
+                };
+                (
+                    "FILE TRANSFER",
+                    format!(
+                        "Drop to Push to /sdcard/Download/ ({} {})",
+                        n,
+                        if n == 1 { "file" } else { "files" }
+                    ),
+                    DrustColors::ACCENT_TEXT,
+                )
+            };
+
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("drust_file_drop_overlay"),
+            ));
+            painter.rect_filled(overlay_rect, egui::Rounding::same(8.0), DrustColors::BG_HUD);
+            painter.rect_stroke(
+                overlay_rect.shrink(4.0),
+                egui::Rounding::same(10.0),
+                egui::Stroke::new(2.0_f32, accent_color),
+            );
+
+            let card_w = (overlay_rect.width() - 48.0).clamp(240.0, 380.0);
+            let card_h = 136.0;
+            let card_rect = egui::Rect::from_center_size(
+                overlay_rect.center(),
+                egui::vec2(card_w, card_h),
+            );
+            painter.rect_filled(
+                card_rect,
+                egui::Rounding::same(12.0),
+                DrustColors::BG_SURFACE,
+            );
+            painter.rect_stroke(
+                card_rect,
+                egui::Rounding::same(12.0),
+                egui::Stroke::new(1.5_f32, accent_color),
+            );
+
+            let cx = card_rect.center().x;
+            painter.text(
+                egui::pos2(cx, card_rect.top() + 26.0),
+                egui::Align2::CENTER_CENTER,
+                badge,
+                egui::FontId::proportional(11.0),
+                accent_color,
+            );
+            painter.text(
+                egui::pos2(cx, card_rect.top() + 58.0),
+                egui::Align2::CENTER_CENTER,
+                title,
+                egui::FontId::proportional(15.0),
+                DrustColors::TEXT_PRIMARY,
+            );
+            painter.text(
+                egui::pos2(cx, card_rect.top() + 86.0),
+                egui::Align2::CENTER_CENTER,
+                "APKs install via ADB · Other files push to /sdcard/Download/",
+                egui::FontId::proportional(11.0),
+                DrustColors::TEXT_SECONDARY,
+            );
+            if let Some((ref serial, ref model)) = target {
+                painter.text(
+                    egui::pos2(cx, card_rect.top() + 112.0),
+                    egui::Align2::CENTER_CENTER,
+                    format!("Target: {} ({})", model, serial),
+                    egui::FontId::proportional(11.0),
+                    DrustColors::STATUS_GREEN,
+                );
+            }
+        }
+
+        let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped_paths.is_empty() {
+            let Some((serial, device_model)) = self.resolve_drop_target_device() else {
+                self.push_toast(
+                    ToastTone::Amber,
+                    "Connect an online Android device before dropping files or APKs.",
+                );
+                return;
+            };
+            let class = classify_dropped_paths(&dropped_paths);
+            if class.folder_count > 0 && class.apk_count == 0 && class.file_count == 0 {
+                self.push_toast(
+                    ToastTone::Amber,
+                    "Folders are not supported yet — drop individual files or APKs.",
+                );
+                return;
+            }
+            if class.folder_count > 0 {
+                self.push_toast(
+                    ToastTone::Amber,
+                    format!(
+                        "Skipped {} folder(s); transferring remaining file(s)...",
+                        class.folder_count
+                    ),
+                );
+            }
+            let valid_files: Vec<PathBuf> = dropped_paths
+                .into_iter()
+                .filter(|p| !p.is_dir())
+                .collect();
+            if !valid_files.is_empty() {
+                self.transfer_in_progress = Some(format!(
+                    "Transferring {} file(s) to {}...",
+                    valid_files.len(),
+                    device_model
+                ));
+                self.push_toast(
+                    ToastTone::Blue,
+                    format!(
+                        "Transferring {} file(s) to {}...",
+                        valid_files.len(),
+                        device_model
+                    ),
+                );
+                let _ = self.bg_tx.send(BgCommand::TransferFiles {
+                    serial,
+                    device_model,
+                    paths: valid_files,
+                });
+            }
+        }
+    }
+
     pub fn trigger_switch_usb_to_wifi(&mut self, serial: String) {
         self.switching_serial = Some(serial.clone());
         let _ = self.bg_tx.send(BgCommand::SwitchUsbToWifi(serial));
@@ -498,6 +1055,10 @@ impl DrustCastApp {
         self.viewport_state = ViewportUiState::default();
         self.active_tab = NavTab::Stage;
         self.stage_devices_expanded = false;
+        self.battery_thermal = None;
+        self.overheat_alert_active = false;
+        self.last_overheat_toast_at = None;
+        let serial_for_poll = device.serial.clone();
         let session = CastSession::start(
             device,
             adb_path,
@@ -508,6 +1069,9 @@ impl DrustCastApp {
             self.viewport_id,
         );
         self.active_session = Some(session);
+        let _ = self
+            .bg_tx
+            .send(BgCommand::SetActiveCastSerial(Some(serial_for_poll)));
         ctx.request_repaint();
     }
 
@@ -515,6 +1079,10 @@ impl DrustCastApp {
         if let Some(mut session) = self.active_session.take() {
             session.stop();
         }
+        let _ = self.bg_tx.send(BgCommand::SetActiveCastSerial(None));
+        self.battery_thermal = None;
+        self.overheat_alert_active = false;
+        self.last_overheat_toast_at = None;
         self.viewport_state.texture = None;
         self.viewport_state.texture_is_docked = None;
         self.viewport_state.last_display_dims = None;
@@ -579,6 +1147,130 @@ impl DrustCastApp {
                         );
                     }
                 }
+                BgResult::WifiPaired {
+                    host,
+                    auto_connected_endpoint,
+                    result,
+                } => {
+                    self.wifi_pairing = false;
+                    self.qr_pair_watching = false;
+                    match result {
+                        Ok(paired_ep) => {
+                            self.wifi_error = None;
+                            self.wifi_pair_endpoint_input.clear();
+                            self.wifi_pair_code_input.clear();
+                            if let Some(conn_ep) = auto_connected_endpoint {
+                                self.config.add_recent_wifi_ip(&conn_ep);
+                                self.save_config();
+                                self.show_wifi_modal = false;
+                                self.push_toast(
+                                    ToastTone::Green,
+                                    format!("Paired & connected to {} over Wi-Fi!", conn_ep),
+                                );
+                            } else {
+                                self.wifi_modal_tab = WifiModalTab::Connect;
+                                if let Some(h) = host {
+                                    self.wifi_input = format!("{}:", h);
+                                }
+                                self.push_toast(
+                                    ToastTone::Green,
+                                    format!(
+                                        "Paired with {}! Enter the Wireless Debugging connect port to connect.",
+                                        paired_ep
+                                    ),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            self.wifi_error = Some(err);
+                        }
+                    }
+                }
+                BgResult::TransferProgress(msg) => {
+                    self.transfer_in_progress = Some(msg);
+                }
+                BgResult::TransferFinished {
+                    installed,
+                    pushed,
+                    errors,
+                } => {
+                    self.transfer_in_progress = None;
+                    if !installed.is_empty() {
+                        let msg = if installed.len() == 1 {
+                            format!("Installed {} successfully.", installed[0])
+                        } else {
+                            format!("Installed {} APKs successfully.", installed.len())
+                        };
+                        self.push_toast(ToastTone::Green, msg);
+                    }
+                    if !pushed.is_empty() {
+                        let msg = if pushed.len() == 1 {
+                            format!("Pushed {} to /sdcard/Download/.", pushed[0])
+                        } else {
+                            format!("Pushed {} files to /sdcard/Download/.", pushed.len())
+                        };
+                        self.push_toast(ToastTone::Green, msg);
+                    }
+                    for err in errors {
+                        self.push_toast(ToastTone::Red, err);
+                    }
+                }
+                BgResult::BatteryThermalPolled(info_opt) => {
+                    if self.active_session.is_none() {
+                        continue;
+                    }
+                    if let Some(info) = info_opt {
+                        self.battery_thermal = Some(info);
+                        let now = Instant::now();
+                        if should_trigger_overheat_alert(
+                            info.temp_c,
+                            &mut self.overheat_alert_active,
+                            &mut self.last_overheat_toast_at,
+                            now,
+                        ) {
+                            let model = self
+                                .active_session
+                                .as_ref()
+                                .map(|s| s.device.model.clone())
+                                .unwrap_or_else(|| "Phone".to_string());
+                            self.push_toast(
+                                ToastTone::Red,
+                                format!(
+                                    "Overheat Warning: {} reached {:.1}°C (> {:.0}°C)! Enable Screen Off or lower bitrate to cool down.",
+                                    model,
+                                    info.temp_c,
+                                    adb::OVERHEAT_THRESHOLD_C
+                                ),
+                            );
+                        }
+                    }
+                }
+                BgResult::MdnsServicesPolled(services) => {
+                    let mut connects: Vec<MdnsService> = Vec::new();
+                    let mut pairing_count = 0usize;
+                    for svc in services {
+                        if svc.is_pairing() {
+                            pairing_count += 1;
+                        } else if svc.is_connect()
+                            && !connects.iter().any(|c| c.endpoint == svc.endpoint)
+                        {
+                            connects.push(svc);
+                        }
+                    }
+                    self.mdns_connect_services = connects;
+                    let conn_count = self.mdns_connect_services.len();
+                    self.qr_mdns_status = if pairing_count > 0 {
+                        "Pairing service detected — completing ADB handshake...".to_string()
+                    } else if conn_count > 0 {
+                        format!(
+                            "ADB mDNS active ({} Wi-Fi {} found) — waiting for QR scan...",
+                            conn_count,
+                            if conn_count == 1 { "device" } else { "devices" }
+                        )
+                    } else {
+                        "ADB mDNS listening — scan QR on Android Wireless Debugging".to_string()
+                    };
+                }
             }
         }
 
@@ -641,8 +1333,7 @@ impl DrustCastApp {
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.show_wifi_modal {
-                self.show_wifi_modal = false;
-                self.wifi_error = None;
+                self.close_wifi_modal();
             }
             if self.show_adb_modal {
                 self.show_adb_modal = false;
@@ -668,6 +1359,9 @@ impl eframe::App for DrustCastApp {
         // Render Modals
         modals::render_modals(self, ctx);
 
+        // Handle Drag-and-Drop Files & APKs on main window
+        self.handle_file_drop_and_overlay(ctx, ctx.screen_rect());
+
         // Render Separate Casting Viewport (Window 2) ONLY when active & Separate mode
         if self.active_session.is_some() && self.config.viewport_mode == ViewportMode::Separate {
             viewport::render_casting_viewport(self, ctx);
@@ -692,5 +1386,123 @@ impl eframe::App for DrustCastApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.stop_casting();
         self.save_config();
+    }
+}
+
+/// Evaluates whether an overheat reminder toast should fire (`temp_c > 44.0°C`).
+/// Enforces a 90-second anti-spam cooldown while overheating and resets hysteresis at `<= 42.5°C`.
+pub fn should_trigger_overheat_alert(
+    temp_c: f32,
+    alert_active: &mut bool,
+    last_toast_at: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    const COOLDOWN: Duration = Duration::from_secs(90);
+    if temp_c > adb::OVERHEAT_THRESHOLD_C {
+        let should_fire = if !*alert_active {
+            true
+        } else {
+            last_toast_at
+                .map(|prev| now.saturating_duration_since(prev) >= COOLDOWN)
+                .unwrap_or(true)
+        };
+        *alert_active = true;
+        if should_fire {
+            *last_toast_at = Some(now);
+        }
+        should_fire
+    } else {
+        if temp_c <= adb::OVERHEAT_RESET_C {
+            *alert_active = false;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overheat_alert_enforces_44c_threshold_hysteresis_and_cooldown() {
+        let mut active = false;
+        let mut last = None;
+        let t0 = Instant::now();
+
+        // 44.0°C is NOT overheat
+        assert!(!should_trigger_overheat_alert(44.0, &mut active, &mut last, t0));
+        assert!(!active);
+
+        // 44.1°C triggers immediately
+        assert!(should_trigger_overheat_alert(44.1, &mut active, &mut last, t0));
+        assert!(active);
+
+        // 30s later still 45.0°C -> suppressed by 90s cooldown
+        assert!(!should_trigger_overheat_alert(
+            45.0,
+            &mut active,
+            &mut last,
+            t0 + Duration::from_secs(30)
+        ));
+
+        // 91s later still 44.5°C -> fires reminder again
+        assert!(should_trigger_overheat_alert(
+            44.5,
+            &mut active,
+            &mut last,
+            t0 + Duration::from_secs(91)
+        ));
+
+        // Dip to 43.0°C does NOT reset hysteresis (> 42.5°C)
+        assert!(!should_trigger_overheat_alert(
+            43.0,
+            &mut active,
+            &mut last,
+            t0 + Duration::from_secs(100)
+        ));
+        assert!(active);
+
+        // Cool down to 42.5°C resets hysteresis -> next >44.0°C fires immediately
+        assert!(!should_trigger_overheat_alert(
+            42.5,
+            &mut active,
+            &mut last,
+            t0 + Duration::from_secs(110)
+        ));
+        assert!(!active);
+        assert!(should_trigger_overheat_alert(
+            44.2,
+            &mut active,
+            &mut last,
+            t0 + Duration::from_secs(115)
+        ));
+    }
+
+    #[test]
+    fn qr_pair_session_generates_valid_adb_wifi_payload() {
+        let s1 = QrPairSession::generate(1);
+        let s2 = QrPairSession::generate(2);
+        assert!(s1.service_name.starts_with("studio-"));
+        assert_eq!(s1.password.len(), 10);
+        assert_eq!(
+            s1.payload,
+            format!("WIFI:T:ADB;S:{};P:{};;", s1.service_name, s1.password)
+        );
+        assert_ne!(s1.payload, s2.payload);
+    }
+
+    #[test]
+    fn classifies_dropped_apks_files_and_folders() {
+        let dir = std::env::temp_dir();
+        let paths = vec![
+            PathBuf::from("game.apk"),
+            PathBuf::from("PATCH.APK"),
+            PathBuf::from("screenshot.png"),
+            dir,
+        ];
+        let c = classify_dropped_paths(&paths);
+        assert_eq!(c.apk_count, 2);
+        assert_eq!(c.file_count, 1);
+        assert_eq!(c.folder_count, 1);
     }
 }

@@ -12,6 +12,10 @@ pub fn default_support_email() -> String {
     "masronfast@gmail.com".to_string()
 }
 
+pub fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ViewportMode {
     #[default]
@@ -96,6 +100,8 @@ pub struct AppConfig {
     pub audio_sync_offset_ms: i32,
     pub turn_screen_off: bool,
     pub stay_awake: bool,
+    #[serde(default = "default_true")]
+    pub clipboard_autosync: bool,
     pub clean_feed: bool,
     pub always_on_top: bool,
     pub viewport_mode: ViewportMode,
@@ -118,6 +124,7 @@ impl Default for AppConfig {
             audio_sync_offset_ms: 0,
             turn_screen_off: false,
             stay_awake: true,
+            clipboard_autosync: true,
             clean_feed: false,
             always_on_top: false,
             viewport_mode: ViewportMode::Docked,
@@ -239,6 +246,44 @@ fn is_valid_host(host: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
+/// Validates a Wireless Debugging pairing endpoint (`IP:PAIR_PORT`).
+/// Unlike `normalize_wifi_endpoint`, an explicit non-zero port is required.
+pub fn normalize_pairing_endpoint(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    let (host, port_str) = trimmed.rsplit_once(':')?;
+    let parsed_port: u16 = port_str.parse().ok()?;
+    if parsed_port == 0 || !is_valid_host(host) {
+        return None;
+    }
+    Some(format!("{}:{}", host, parsed_port))
+}
+
+/// Validates a 6-digit Android Wireless Debugging pairing code (allows spaces/hyphens).
+pub fn normalize_pairing_code(input: &str) -> Option<String> {
+    let digits: String = input
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    if digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_digit()) {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
+/// Extracts the host/IP portion of a normalized `host:port` endpoint.
+pub fn extract_endpoint_host(endpoint: &str) -> Option<&str> {
+    let (host, _) = endpoint.trim().rsplit_once(':')?;
+    if is_valid_host(host) {
+        Some(host)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,5 +397,30 @@ mod tests {
         assert_eq!(loaded_docked.viewport_mode, ViewportMode::Docked);
 
         let _ = fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn pairing_validators_and_clipboard_default() {
+        assert_eq!(
+            normalize_pairing_endpoint("192.168.1.50:37123"),
+            Some("192.168.1.50:37123".to_string())
+        );
+        assert_eq!(normalize_pairing_endpoint("192.168.1.50"), None);
+        assert_eq!(normalize_pairing_endpoint("-bad:37123"), None);
+        assert_eq!(normalize_pairing_endpoint("192.168.1.50:0"), None);
+
+        assert_eq!(
+            normalize_pairing_code("482 910"),
+            Some("482910".to_string())
+        );
+        assert_eq!(
+            normalize_pairing_code("482-910"),
+            Some("482910".to_string())
+        );
+        assert_eq!(normalize_pairing_code("12345"), None);
+        assert_eq!(normalize_pairing_code("12345a"), None);
+
+        assert_eq!(extract_endpoint_host("192.168.1.50:37123"), Some("192.168.1.50"));
+        assert!(AppConfig::default().clipboard_autosync);
     }
 }
