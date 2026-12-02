@@ -2,6 +2,18 @@
 
 All notable changes to **Drust Cast** are documented in this file.
 
+## [0.2.1] — 2026-12-02
+
+### Fixed
+- **Samsung Android 15 / One UI 7 Casting Crash (`stack corruption detected`):** Trimmed redundant default CLI flags passed to `scrcpy-server` v3.3.4 so the full `app_process` command line stays under `~170` bytes — completely preventing Samsung's 256-byte `CCodec::customConfigVideoEncoder()` stack buffer overflow (`SIGABRT` / endless reconnect loop) on devices such as Samsung Galaxy A14 (`SM-A145F`).
+
+### Added
+- **Seamless Multi-Network Wi-Fi Reconnect (Office ↔ Home):**
+  - **Idle Stage Auto-Discovery:** Automatically polls `adb mdns services` every 4 seconds when idle and surfaces already-paired Android 11+ Wireless Debugging devices right on the main **Stage** with a 1-click **`Connect Wi-Fi`** card — no QR re-pairing needed when switching Wi-Fi networks.
+  - **1-Click `Reset ADB mDNS`:** Restarts the local ADB daemon asynchronously from the Stage empty state or Wi-Fi modal so Windows refreshes mDNS bindings cleanly on the new Wi-Fi interface.
+  - **Stale `offline` Wi-Fi Ghost Cleanup:** Clicking **Refresh** automatically disconnects stale offline Wi-Fi endpoints left over from previous networks.
+  - **Direct 1-Click Connect in QR Tab:** Displays clickable **`Connect <IP:PORT>`** buttons directly inside `Pair Device → QR Code` whenever an already-paired device is detected on the network.
+
 ## [0.2.0] — 2026-11-30
 
 ### Added

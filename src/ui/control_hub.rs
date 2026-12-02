@@ -3494,7 +3494,12 @@ fn render_devices_section(app: &mut DrustCastApp, ui: &mut egui::Ui, ctx: &egui:
     });
     ui.add_space(8.0);
 
+    let discovered_wifi = app.unconnected_mdns_connect_services();
     if app.devices.is_empty() {
+        if !discovered_wifi.is_empty() {
+            render_mdns_discovered_section(app, ui, &discovered_wifi);
+            ui.add_space(10.0);
+        }
         render_empty_state(app, ui);
         return;
     }
@@ -3797,6 +3802,92 @@ fn render_devices_section(app: &mut DrustCastApp, ui: &mut egui::Ui, ctx: &egui:
     if let Some(ep) = disconnect_ep {
         app.trigger_disconnect_wifi(ep);
     }
+
+    if !discovered_wifi.is_empty() {
+        ui.add_space(12.0);
+        render_mdns_discovered_section(app, ui, &discovered_wifi);
+    }
+}
+
+fn render_mdns_discovered_section(
+    app: &mut DrustCastApp,
+    ui: &mut egui::Ui,
+    discovered: &[crate::adb::MdnsService],
+) {
+    ui.label(
+        RichText::new("DISCOVERED ON WI-FI (READY TO CONNECT)")
+            .size(11.0)
+            .strong()
+            .color(DrustColors::STATUS_BLUE),
+    );
+    ui.add_space(6.0);
+
+    let mut connect_endpoint: Option<String> = None;
+    for svc in discovered {
+        egui::Frame::none()
+            .fill(DrustColors::BG_SURFACE)
+            .stroke(Stroke::new(1.0_f32, DrustColors::STATUS_BLUE_BORDER))
+            .rounding(Rounding::same(10.0))
+            .inner_margin(Margin::symmetric(14.0, 12.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            render_badge(
+                                ui,
+                                "Wi-Fi Ready",
+                                DrustColors::STATUS_BLUE_BG,
+                                DrustColors::STATUS_BLUE_BORDER,
+                                DrustColors::STATUS_BLUE,
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(&svc.endpoint)
+                                    .monospace()
+                                    .size(13.5)
+                                    .strong()
+                                    .color(DrustColors::TEXT_PRIMARY),
+                            );
+                        });
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(
+                                "Paired Android Wireless Debugging device found on this network — no QR re-pairing needed.",
+                            )
+                            .size(11.5)
+                            .color(DrustColors::TEXT_SECONDARY),
+                        );
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let btn = egui::Button::new(
+                            RichText::new(if app.wifi_connecting {
+                                "Connecting..."
+                            } else {
+                                "Connect Wi-Fi"
+                            })
+                            .size(12.5)
+                            .strong()
+                            .color(DrustColors::TEXT_ON_ACCENT),
+                        )
+                        .fill(DrustColors::ACCENT_PRIMARY)
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(6.0))
+                        .min_size(vec2(118.0, 32.0));
+
+                        if ui.add_enabled(!app.wifi_connecting, btn).clicked() {
+                            connect_endpoint = Some(svc.endpoint.clone());
+                        }
+                    });
+                });
+            });
+        ui.add_space(6.0);
+    }
+
+    if let Some(ep) = connect_endpoint {
+        app.start_wifi_connect(&ep);
+    }
 }
 
 fn render_empty_state(app: &mut DrustCastApp, ui: &mut egui::Ui) {
@@ -3851,6 +3942,30 @@ fn render_empty_state(app: &mut DrustCastApp, ui: &mut egui::Ui) {
                     .min_size(vec2(84.0, 32.0));
                     if ui.add(ref_btn).clicked() {
                         app.trigger_refresh();
+                    }
+
+                    let reset_btn = egui::Button::new(
+                        RichText::new(if app.adb_resetting {
+                            "Resetting..."
+                        } else {
+                            "Reset ADB mDNS"
+                        })
+                        .size(12.5)
+                        .color(DrustColors::TEXT_SECONDARY),
+                    )
+                    .fill(DrustColors::BG_PANEL)
+                    .stroke(Stroke::new(1.0_f32, DrustColors::BORDER_SUBTLE))
+                    .rounding(Rounding::same(6.0))
+                    .min_size(vec2(126.0, 32.0));
+                    let can_reset = app.active_session.is_none() && !app.adb_resetting;
+                    if ui
+                        .add_enabled(can_reset, reset_btn)
+                        .on_hover_text(
+                            "Restarts ADB daemon to refresh Wi-Fi discovery after switching networks (e.g. Office <-> Home).",
+                        )
+                        .clicked()
+                    {
+                        app.trigger_reset_adb_server();
                     }
                 });
             });

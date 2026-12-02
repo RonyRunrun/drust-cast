@@ -133,40 +133,49 @@ impl ScrcpyLaunchOptions {
         format!("scrcpy_{:08x}", self.scid)
     }
 
-    /// Builds CLI arguments passed to `com.genymobile.scrcpy.Server`.
+    /// Builds minimal CLI arguments passed to `com.genymobile.scrcpy.Server`.
+    ///
+    /// IMPORTANT (Samsung One UI / Android 11-15 bug): Samsung's `CCodec::customConfigVideoEncoder()`
+    /// copies `/proc/self/cmdline` into a fixed 256-byte stack buffer, crashing `app_process` with
+    /// `SIGABRT: stack corruption detected (-fstack-protector)` if the cmdline exceeds ~255 bytes.
+    /// Therefore we omit every flag that already matches `scrcpy-server` v3.3.4 built-in defaults
+    /// (`video=true`, `audio=true`, `control=true`, `cleanup=true`, `send_*_meta=true`,
+    /// `send_dummy_byte=true`, `video_codec=h264`, `audio_codec=opus`, `clipboard_autosync=true`,
+    /// `power_off_on_close=false`, `stay_awake=false`).
     pub fn build_server_args(&self, server_version: &str) -> Vec<String> {
         let mut args = vec![
             server_version.to_string(),
             format!("scid={:08x}", self.scid),
-            "log_level=info".to_string(),
             "tunnel_forward=true".to_string(),
-            "video=true".to_string(),
-            format!("audio={}", self.audio_enabled),
-            "control=true".to_string(),
-            "cleanup=true".to_string(),
-            "send_device_meta=true".to_string(),
-            "send_codec_meta=true".to_string(),
-            "send_frame_meta=true".to_string(),
-            "send_dummy_byte=true".to_string(),
-            format!("video_codec={}", self.video_codec.scrcpy_arg()),
             format!("video_bit_rate={}", self.video_bit_rate),
             format!("max_fps={}", self.max_fps),
-            format!("stay_awake={}", self.stay_awake),
-            format!("clipboard_autosync={}", self.clipboard_autosync),
-            "power_off_on_close=false".to_string(),
         ];
+
+        if self.video_codec != VideoCodec::H264 {
+            args.push(format!("video_codec={}", self.video_codec.scrcpy_arg()));
+        }
 
         if self.max_size > 0 {
             args.push(format!("max_size={}", self.max_size));
         }
 
-        if self.audio_enabled {
-            if let Some(codec_arg) = self.audio_codec.scrcpy_arg() {
+        if !self.audio_enabled {
+            args.push("audio=false".to_string());
+        } else if let Some(codec_arg) = self.audio_codec.scrcpy_arg() {
+            if self.audio_codec != AudioCodec::Opus {
                 args.push(format!("audio_codec={}", codec_arg));
-                if self.audio_codec != AudioCodec::Raw {
-                    args.push(format!("audio_bit_rate={}", self.audio_bit_rate));
-                }
             }
+            if self.audio_codec != AudioCodec::Raw && self.audio_bit_rate != 128_000 {
+                args.push(format!("audio_bit_rate={}", self.audio_bit_rate));
+            }
+        }
+
+        if self.stay_awake {
+            args.push("stay_awake=true".to_string());
+        }
+
+        if !self.clipboard_autosync {
+            args.push("clipboard_autosync=false".to_string());
         }
 
         args
@@ -478,13 +487,25 @@ mod tests {
             turn_screen_off: false,
         };
         assert_eq!(opts.abstract_socket_name(), "scrcpy_0abcdef1");
-        let args = opts.build_server_args("3.1");
-        assert_eq!(args[0], "3.1");
+        let args = opts.build_server_args("3.3.4");
+        assert_eq!(args[0], "3.3.4");
         assert!(args.contains(&"tunnel_forward=true".to_string()));
-        assert!(args.contains(&"clipboard_autosync=true".to_string()));
-        assert!(args.contains(&"video_codec=h264".to_string()));
-        assert!(args.contains(&"audio_codec=opus".to_string()));
         assert!(args.contains(&"max_size=1920".to_string()));
+        assert!(args.contains(&"stay_awake=true".to_string()));
+        // Default flags must be omitted to stay strictly under Samsung's 256-byte CCodec cmdline buffer.
+        assert!(!args.contains(&"video_codec=h264".to_string()));
+        assert!(!args.contains(&"audio_codec=opus".to_string()));
+        assert!(!args.contains(&"clipboard_autosync=true".to_string()));
+        let full_cmdline = format!(
+            "app_process / com.genymobile.scrcpy.Server {}",
+            args.join(" ")
+        );
+        assert!(
+            full_cmdline.len() < 240,
+            "cmdline too long for Samsung CCodec ({} bytes): {}",
+            full_cmdline.len(),
+            full_cmdline
+        );
     }
 
     #[test]

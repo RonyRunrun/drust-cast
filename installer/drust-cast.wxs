@@ -2,7 +2,7 @@
   <Package
     Name="Drust Cast"
     Manufacturer="RonyRunrun"
-    Version="0.2.0.0"
+    Version="0.2.1.0"
     UpgradeCode="8A6B3F12-4D9E-4C2A-9B18-7F2E5C1D0A44"
     Scope="perMachine">
 

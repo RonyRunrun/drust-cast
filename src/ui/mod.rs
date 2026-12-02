@@ -167,10 +167,12 @@ pub enum BgResult {
     },
     BatteryThermalPolled(Option<BatteryThermalInfo>),
     MdnsServicesPolled(Vec<MdnsService>),
+    AdbServerReset(Result<(), String>),
 }
 
 pub enum BgCommand {
-    PollNow,
+    RefreshWithCleanup,
+    ResetAdbServer,
     UpdateAdbPath(Option<PathBuf>),
     SetActiveCastSerial(Option<String>),
     SetWifiModalOpen(bool),
@@ -256,6 +258,7 @@ pub struct DrustCastApp {
     qr_nonce: u64,
 
     pub show_adb_modal: bool,
+    pub adb_resetting: bool,
     pub transfer_in_progress: Option<String>,
     pub battery_thermal: Option<BatteryThermalInfo>,
     pub overheat_alert_active: bool,
@@ -310,8 +313,30 @@ impl DrustCastApp {
                                 last_mdns_poll = Instant::now() - Duration::from_secs(10);
                             }
                         }
-                        Ok(BgCommand::PollNow) => {
+                        Ok(BgCommand::RefreshWithCleanup) => {
+                            if let Some(ref adb) = current_adb {
+                                let removed = adb::cleanup_offline_wifi_devices(adb);
+                                if removed > 0 {
+                                    log::info!(
+                                        "Cleaned up {} stale offline Wi-Fi device(s) on refresh",
+                                        removed
+                                    );
+                                }
+                            }
                             last_poll = Instant::now() - Duration::from_secs(10);
+                            last_mdns_poll = Instant::now() - Duration::from_secs(10);
+                        }
+                        Ok(BgCommand::ResetAdbServer) => {
+                            let res = if let Some(ref adb) = current_adb {
+                                props_cache.clear();
+                                adb::restart_adb_server(adb)
+                            } else {
+                                Err("ADB is not configured.".to_string())
+                            };
+                            let _ = res_tx.send(BgResult::AdbServerReset(res));
+                            last_poll = Instant::now() - Duration::from_secs(10);
+                            last_mdns_poll = Instant::now() - Duration::from_secs(10);
+                            poll_ctx.request_repaint();
                         }
                         Ok(BgCommand::ConnectWifi(endpoint)) => {
                             let res = if let Some(ref adb) = current_adb {
@@ -460,8 +485,15 @@ impl DrustCastApp {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
 
-                    if wifi_modal_open || qr_watch.is_some() {
-                        if last_mdns_poll.elapsed() >= Duration::from_millis(1200) {
+                    let mdns_interval = if wifi_modal_open || qr_watch.is_some() {
+                        Some(Duration::from_millis(1200))
+                    } else if active_cast_serial.is_none() {
+                        Some(Duration::from_secs(4))
+                    } else {
+                        None
+                    };
+                    if let Some(interval) = mdns_interval {
+                        if last_mdns_poll.elapsed() >= interval {
                             last_mdns_poll = Instant::now();
                             if let Some(ref adb) = current_adb {
                                 let services = adb::list_mdns_services(adb);
@@ -559,6 +591,7 @@ impl DrustCastApp {
                 .to_string(),
             qr_nonce: 2,
             show_adb_modal: false,
+            adb_resetting: false,
             transfer_in_progress: None,
             battery_thermal: None,
             overheat_alert_active: false,
@@ -682,7 +715,25 @@ impl DrustCastApp {
     pub fn trigger_refresh(&mut self) {
         self.is_scanning = true;
         self.audio_devices = audio::list_output_devices();
-        let _ = self.bg_tx.send(BgCommand::PollNow);
+        let _ = self.bg_tx.send(BgCommand::RefreshWithCleanup);
+    }
+
+    pub fn trigger_reset_adb_server(&mut self) {
+        if self.active_session.is_some() || self.adb_resetting {
+            return;
+        }
+        self.adb_resetting = true;
+        self.is_scanning = true;
+        self.mdns_connect_services.clear();
+        self.push_toast(
+            ToastTone::Blue,
+            "Restarting ADB & refreshing Wi-Fi mDNS discovery...",
+        );
+        let _ = self.bg_tx.send(BgCommand::ResetAdbServer);
+    }
+
+    pub fn unconnected_mdns_connect_services(&self) -> Vec<MdnsService> {
+        filter_unconnected_mdns_services(&self.mdns_connect_services, &self.devices)
     }
 
     pub fn open_adb_file_picker(&mut self) {
@@ -1271,6 +1322,20 @@ impl DrustCastApp {
                         "ADB mDNS listening — scan QR on Android Wireless Debugging".to_string()
                     };
                 }
+                BgResult::AdbServerReset(res) => {
+                    self.adb_resetting = false;
+                    match res {
+                        Ok(()) => {
+                            self.push_toast(
+                                ToastTone::Green,
+                                "ADB mDNS refreshed — scanning for Wi-Fi & USB devices.",
+                            );
+                        }
+                        Err(err) => {
+                            self.push_toast(ToastTone::Red, err);
+                        }
+                    }
+                }
             }
         }
 
@@ -1389,6 +1454,24 @@ impl eframe::App for DrustCastApp {
     }
 }
 
+/// Filters mDNS `_adb-tls-connect._tcp` services to those not already online in `adb devices`.
+pub fn filter_unconnected_mdns_services(
+    services: &[MdnsService],
+    devices: &[AndroidDevice],
+) -> Vec<MdnsService> {
+    services
+        .iter()
+        .filter(|svc| {
+            svc.is_connect()
+                && !devices.iter().any(|d| {
+                    d.state == DeviceState::Online
+                        && (d.serial == svc.endpoint || d.serial.starts_with(&svc.instance_name))
+                })
+        })
+        .cloned()
+        .collect()
+}
+
 /// Evaluates whether an overheat reminder toast should fire (`temp_c > 44.0°C`).
 /// Enforces a 90-second anti-spam cooldown while overheating and resets hysteresis at `<= 42.5°C`.
 pub fn should_trigger_overheat_alert(
@@ -1504,5 +1587,36 @@ mod tests {
         assert_eq!(c.apk_count, 2);
         assert_eq!(c.file_count, 1);
         assert_eq!(c.folder_count, 1);
+    }
+
+    #[test]
+    fn filters_out_already_online_mdns_devices() {
+        let services = vec![
+            MdnsService {
+                instance_name: "adb-AAA-111".to_string(),
+                service_type: "_adb-tls-connect._tcp".to_string(),
+                endpoint: "192.168.1.20:41000".to_string(),
+                host: "192.168.1.20".to_string(),
+                port: 41000,
+            },
+            MdnsService {
+                instance_name: "adb-BBB-222".to_string(),
+                service_type: "_adb-tls-connect._tcp".to_string(),
+                endpoint: "192.168.1.25:42000".to_string(),
+                host: "192.168.1.25".to_string(),
+                port: 42000,
+            },
+        ];
+        let devices = vec![AndroidDevice {
+            serial: "adb-AAA-111._adb-tls-connect._tcp".to_string(),
+            model: "Xiaomi".to_string(),
+            android_version: "16".to_string(),
+            sdk_version: 36,
+            connection: adb::DeviceConnection::Wifi,
+            state: DeviceState::Online,
+        }];
+        let remaining = filter_unconnected_mdns_services(&services, &devices);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].endpoint, "192.168.1.25:42000");
     }
 }

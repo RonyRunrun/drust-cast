@@ -20,8 +20,9 @@ fn render_wifi_connect_modal(app: &mut DrustCastApp, ctx: &egui::Context) {
     let mut cancel_clicked = false;
     let mut clicked_recent: Option<String> = None;
     let mut regenerate_qr = false;
+    let mut reset_adb_clicked = false;
 
-    let busy = app.wifi_connecting || app.wifi_pairing;
+    let busy = app.wifi_connecting || app.wifi_pairing || app.adb_resetting;
 
     egui::Window::new("Connect via Wi-Fi")
         .open(&mut open)
@@ -289,14 +290,36 @@ fn render_wifi_connect_modal(app: &mut DrustCastApp, ctx: &egui::Context) {
                                     .color(DrustColors::TEXT_SECONDARY),
                                 );
                                 if !app.mdns_connect_services.is_empty() {
-                                    ui.add_space(6.0);
+                                    ui.add_space(8.0);
                                     ui.label(
                                         RichText::new(
-                                            "Tip: Already paired? Switch to 'Connect (IP:PORT)' for 1-Click Connect.",
+                                            "Already paired device found — click to connect immediately:",
                                         )
                                         .size(11.0)
+                                        .strong()
                                         .color(DrustColors::ACCENT_TEXT),
                                     );
+                                    ui.add_space(4.0);
+                                    for svc in &app.mdns_connect_services {
+                                        let btn = egui::Button::new(
+                                            RichText::new(format!("Connect  {}", svc.endpoint))
+                                                .monospace()
+                                                .size(12.0)
+                                                .strong()
+                                                .color(DrustColors::STATUS_GREEN),
+                                        )
+                                        .fill(DrustColors::STATUS_GREEN_BG)
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            DrustColors::STATUS_GREEN_BORDER,
+                                        ))
+                                        .rounding(Rounding::same(6.0))
+                                        .min_size(Vec2::new(240.0, 30.0));
+                                        if ui.add_enabled(!busy, btn).clicked() {
+                                            clicked_recent = Some(svc.endpoint.clone());
+                                        }
+                                        ui.add_space(4.0);
+                                    }
                                 }
                             });
                         }
@@ -335,6 +358,31 @@ fn render_wifi_connect_modal(app: &mut DrustCastApp, ctx: &egui::Context) {
                     if ui.add_enabled(!busy, regen_btn).clicked() {
                         regenerate_qr = true;
                     }
+                }
+
+                let can_reset = app.active_session.is_none() && !busy;
+                let reset_btn = egui::Button::new(
+                    RichText::new(if app.adb_resetting {
+                        "Resetting..."
+                    } else {
+                        "Reset ADB"
+                    })
+                    .size(12.0)
+                    .color(DrustColors::TEXT_SECONDARY),
+                )
+                .fill(DrustColors::BG_PANEL)
+                .stroke(Stroke::new(1.0_f32, DrustColors::BORDER_SUBTLE))
+                .rounding(Rounding::same(6.0))
+                .min_size(Vec2::new(86.0, 32.0));
+                if ui
+                    .add_enabled(can_reset, reset_btn)
+                    .on_hover_text(
+                        "Restart ADB daemon to refresh mDNS discovery after switching Wi-Fi networks.",
+                    )
+                    .on_disabled_hover_text("Stop active cast before resetting ADB")
+                    .clicked()
+                {
+                    reset_adb_clicked = true;
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -416,6 +464,9 @@ fn render_wifi_connect_modal(app: &mut DrustCastApp, ctx: &egui::Context) {
 
     if regenerate_qr {
         app.regenerate_qr_pair();
+    }
+    if reset_adb_clicked {
+        app.trigger_reset_adb_server();
     }
 
     if let Some(ip) = clicked_recent {

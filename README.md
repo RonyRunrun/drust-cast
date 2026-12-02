@@ -4,7 +4,7 @@
 
 **Ultra-low-latency Android-to-PC screen & audio casting built in native Rust — crafted for YouTube & TikTok live streamers and mobile gamers.**
 
-[![Release](https://img.shields.io/badge/release-v0.2.0-22D3EE?style=flat-square)](https://github.com/RonyRunrun/drust-cast/releases)
+[![Release](https://img.shields.io/badge/release-v0.2.1-22D3EE?style=flat-square)](https://github.com/RonyRunrun/drust-cast/releases)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?style=flat-square)](https://github.com/RonyRunrun/drust-cast/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-34D399?style=flat-square)](./LICENSE)
@@ -79,13 +79,13 @@ Many Android mirroring tools suffer from **noticeable video delay**, **audio des
 ## Quick Start (Windows)
 
 ### Option 1: All-in-One Installer (`.msi`) — Recommended (Zero Setup)
-1. Download **`DrustCast-v0.2.0-windows-x64.msi`** from [**GitHub Releases**](https://github.com/RonyRunrun/drust-cast/releases).
+1. Download **`DrustCast-v0.2.1-windows-x64.msi`** from [**GitHub Releases**](https://github.com/RonyRunrun/drust-cast/releases).
 2. Double-click the `.msi` to install (includes `drust-cast.exe`, `scrcpy-server`, `adb`, and `ffmpeg`, plus Start Menu & Desktop shortcuts).
 3. Enable **Developer Options → USB Debugging** on your Android phone and plug it in via USB.
 4. Open **Drust Cast** and click **Start Casting**.
 
 ### Option 2: Portable Archive (`.zip`) — Lightweight
-1. Download and extract **`DrustCast-v0.2.0-windows-x64.zip`** from [**GitHub Releases**](https://github.com/RonyRunrun/drust-cast/releases) (keep the `assets/` folder next to `drust-cast.exe`).
+1. Download and extract **`DrustCast-v0.2.1-windows-x64.zip`** from [**GitHub Releases**](https://github.com/RonyRunrun/drust-cast/releases) (keep the `assets/` folder next to `drust-cast.exe`).
 2. Make sure `adb` and `ffmpeg` are available in your system `PATH`.
 3. Launch `drust-cast.exe` and click **Start Casting**.
 

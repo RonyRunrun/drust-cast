@@ -1,6 +1,6 @@
 [package]
 name = "drust-cast"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 authors = ["RonyRunrun <masronfast@gmail.com>"]
 description = "Low-latency native Rust Android screen & audio caster for live streamers"

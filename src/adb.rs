@@ -393,6 +393,46 @@ pub fn disconnect_wifi(adb_path: &Path, endpoint: &str) -> Result<(), String> {
     }
 }
 
+/// Disconnects any stale `offline` Wi-Fi endpoints left over from a previous network.
+pub fn cleanup_offline_wifi_devices(adb_path: &Path) -> usize {
+    let Ok(output) = create_hidden_command(adb_path).args(["devices", "-l"]).output() else {
+        return 0;
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut removed = 0usize;
+    for entry in parse_devices_output(&stdout) {
+        if entry.connection == DeviceConnection::Wifi && entry.state == DeviceState::Offline {
+            if disconnect_wifi(adb_path, &entry.serial).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Restarts the local ADB daemon (`kill-server` -> `start-server`) so Windows mDNS
+/// re-binds cleanly to the active Wi-Fi interface after switching networks.
+pub fn restart_adb_server(adb_path: &Path) -> Result<(), String> {
+    let _ = create_hidden_command(adb_path)
+        .args(["kill-server"])
+        .output();
+    thread::sleep(Duration::from_millis(350));
+    let start_out = create_hidden_command(adb_path)
+        .args(["start-server"])
+        .output()
+        .map_err(|e| format!("Failed to restart ADB server: {}", e))?;
+    if start_out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&start_out.stderr).trim().to_string();
+        Err(if err.is_empty() {
+            "ADB server failed to restart.".to_string()
+        } else {
+            err
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MdnsService {
     pub instance_name: String,
